@@ -10,10 +10,12 @@ CREATE TABLE IF NOT EXISTS video_jobs (
   result JSONB,
   error TEXT,
   trigger_run_id TEXT,
+  modal_call_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS video_jobs_created_at_idx ON video_jobs(created_at DESC);
+ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS modal_call_id TEXT;
 CREATE TABLE IF NOT EXISTS scene_generation_jobs (
   id TEXT PRIMARY KEY,
   status TEXT NOT NULL DEFAULT 'queued',

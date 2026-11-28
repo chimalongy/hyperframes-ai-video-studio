@@ -111,11 +111,14 @@ export default function Home() {
         const statusResponse = await fetch(`/api/jobs/${data.jobId}`, { cache: "no-store" });
         const status = await statusResponse.json();
         if (!statusResponse.ok) throw new Error(status.error || "Could not read job status.");
-        setProgress(`Job ${data.jobId}: ${String(status.stage).replaceAll("_"," ")}${status.progress?.completed ? ` (${status.progress.completed}/${status.progress.total})` : ""}`);
+        const completedScenes = status.progress?.completedScenes ?? status.progress?.completed;
+        const totalScenes = status.progress?.totalScenes ?? status.progress?.total;
+        const progressLabel = completedScenes != null && totalScenes != null ? ` (${completedScenes}/${totalScenes} scenes)` : "";
+        setProgress(`Job ${data.jobId}: ${String(status.stage).replaceAll("_"," ")}${progressLabel}`);
         if (status.status === "completed") {
           completed = true;
-          setDownloadUrl(status.result.downloadUrl);
-          setProgress("Audio generated, transcribed, synchronized and video assembled successfully.");
+          setDownloadUrl(status.result.finalUrl);
+          setProgress("Modal finished rendering. Scene videos and the final MP4 are stored in Cloudflare R2.");
         } else if (status.status === "failed") {
           throw new Error(status.error || "Video generation failed.");
         }
@@ -150,7 +153,7 @@ export default function Home() {
         </div>
         <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-400">
           <span className="h-2 w-2 rounded-full bg-emerald-400" />
-          Local rendering workspace
+          Cloud rendering on Modal
         </div>
       </header>
 
@@ -162,7 +165,7 @@ export default function Home() {
           Turn a script into a <span className="text-indigo-300">moving visual story.</span>
         </h1>
         <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-400 md:text-base">
-          Gemini plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg assemble the final video.
+          Gemini plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg on Modal render and assemble the final video.
         </p>
       </section>
 
@@ -256,8 +259,8 @@ export default function Home() {
             <div className="space-y-4">
               <PipelineStep icon={<Layers3 size={17}/>} title="1. Script analysis" description="Gemini identifies narrative beats and creates the scene breakdown." active={busy === "generate"} done={!!result} />
               <PipelineStep icon={<Code2 size={17}/>} title="2. Scene code generation" description="Gemini writes original HTML, CSS, SVG and GSAP code for every scene." active={busy === "generate"} done={!!result} />
-              <PipelineStep icon={<Film size={17}/>} title="3. Render individual scenes" description="Each scene becomes its own HyperFrames composition and MP4." active={busy === "render"} done={!!downloadUrl} />
-              <PipelineStep icon={<Clapperboard size={17}/>} title="4. Merge final video" description="FFmpeg joins scene MP4 files in script order." active={busy === "render" && progress.includes("Merging")} done={!!downloadUrl} />
+              <PipelineStep icon={<Film size={17}/>} title="3. Render individual scenes" description="Modal renders each scene and uploads its MP4 directly to Cloudflare R2." active={busy === "render"} done={!!downloadUrl} />
+              <PipelineStep icon={<Clapperboard size={17}/>} title="4. Merge final video" description="Modal assembles the final MP4 and uploads it directly to Cloudflare R2." active={busy === "render" && progress.includes("assembling")} done={!!downloadUrl} />
             </div>
           </div>
 
@@ -315,7 +318,7 @@ export default function Home() {
                   <Download size={17}/> Download final MP4
                 </a>
               )}
-              <p className="mt-3 text-center text-[10px] leading-5 text-slate-500">Rendering can take several minutes depending on scene count, complexity and your computer.</p>
+              <p className="mt-3 text-center text-[10px] leading-5 text-slate-500">Rendering runs on Modal cloud workers. Scene videos and the final MP4 are stored in Cloudflare R2.</p>
             </div>
           )}
 

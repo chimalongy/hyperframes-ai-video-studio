@@ -1,7 +1,0 @@
-{
-  "version": 3,
-  "sources": ["../../../trigger.config.mjs"],
-  "sourcesContent": ["import { defineConfig } from \"@trigger.dev/sdk\";\nexport default defineConfig({\n  project: process.env.TRIGGER_PROJECT_REF,\n  runtime: \"node\",\n  logLevel: \"info\",\n  maxDuration: 3600,\n  retries: { enabled: true, maxAttempts: 3 },\n  build: {}\n});\nexport const resolveEnvVars = undefined;"],
-  "mappings": ";;;;;;;;;AAAA;AACA,IAAO,yBAAQ,aAAa;AAAA,EAC1B,SAAS,QAAQ,IAAI;AAAA,EACrB,SAAS;AAAA,EACT,UAAU;AAAA,EACV,aAAa;AAAA,EACb,SAAS,EAAE,SAAS,MAAM,aAAa,EAAE;AAAA,EACzC,OAAO,CAAC;AACV,CAAC;AACM,IAAM,iBAAiB;",
-  "names": []
-}

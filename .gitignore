@@ -3,5 +3,8 @@ node_modules
 .env*
 !.env.example
 .DS_Store
-data/*
-!data/.gitkeep
+.trigger/
+data/
+__pycache__/
+*.py[cod]
+.venv/

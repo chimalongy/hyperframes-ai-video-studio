@@ -1,82 +1,127 @@
-# FrameForge AI — HyperFrames + audio pipeline
+# FrameForge AI — Modal rendering edition
 
-This version adds persistent job records, Trigger.dev orchestration, Kokoro scene narration, Whisper word timestamps, and Cloudflare R2 asset storage. The existing Modal deployments are called through their existing HTTP APIs and are not modified.
+FrameForge generates scene plans and independent HTML/CSS/JavaScript compositions, creates narration with the existing Kokoro Modal service, transcribes narration with the existing Whisper Modal service, and renders all video on a **separate Modal deployment**.
 
-## Pipeline
+## Architecture
 
-1. Next.js queues a `generate-scenes` Trigger.dev task. The task calls Gemini to plan scenes and generate independent HTML/CSS/GSAP code, then saves the result in Neon.
-2. When you render, Next.js persists the video job and complete scene payload in Neon, then starts the `generate-video` Trigger.dev task.
-3. Trigger.dev calls the existing Kokoro `/bulk-generate` endpoint once per job. Every scene uses the same `KOKORO_VOICE` and `KOKORO_SPEED`.
-4. Trigger.dev sends each returned audio URL to the existing Whisper `/transcribe` endpoint and persists transcripts/word timestamps in Neon.
-5. Trigger.dev calls the app's renderer. HyperFrames renders each scene; FFmpeg muxes that scene's WAV narration and assembles the MP4.
-6. Trigger.dev uploads the final MP4 to Cloudflare R2 and records its public URL in Neon.
+1. Next.js creates scene-generation and video jobs and stores job data in Neon.
+2. Trigger.dev orchestrates Gemini scene generation, Kokoro narration, Whisper transcription and Modal rendering.
+3. The existing Kokoro and Whisper Modal deployments are called through their existing HTTP APIs. Their deployments are not changed.
+4. Trigger.dev calls `MODAL_RENDER_API_URL/render` on the new `frameforge-video-renderer` Modal deployment.
+5. The Modal renderer runs HyperFrames + Chromium and FFmpeg. It uploads each completed scene MP4 directly to Cloudflare R2 and records its URL/key in `video_job_assets`.
+6. Modal assembles the final MP4, uploads it directly to R2, and updates `video_jobs.result` and the `final_video` asset record in Neon.
+7. Trigger.dev polls the Modal `/status/{jobId}` endpoint. The frontend reads the Neon job status and links directly to the final R2 URL.
+
+**There is no local or Vercel rendering.** The Next.js app no longer has `/api/render` or `/api/download` routes, no longer imports the HyperFrames renderer, and does not store rendered videos under `./data`. Modal uses temporary container scratch space during a render and deletes it after processing; R2 is the durable storage location.
 
 ## Requirements
 
 - Node.js 22+
-- Neon PostgreSQL database
-- Trigger.dev account/project
-- Cloudflare R2 bucket and an R2 API token with read/write object access
+- Neon PostgreSQL
+- Trigger.dev project
+- Gemini API key (entered in the app)
+- Cloudflare R2 bucket and bucket-scoped API token with object read/write access
 - Existing Kokoro and Whisper Modal endpoints
-- FFmpeg installed on the machine running the Next.js renderer
-- HyperFrames' browser/runtime dependencies installed as documented by HyperFrames
+- A Modal workspace for the new rendering deployment
+- Python 3.11+ locally for the Modal CLI
 
-## Setup
+## 1. Configure environment
 
-1. Create a Neon database.
-2. Run `db/schema.sql` against that database.
-3. Copy `.env.example` to `.env.local` and configure all values. Set `APP_BASE_URL` to a URL reachable from Trigger.dev workers (a localhost URL will not work from Trigger.dev Cloud).
-4. Keep secrets server-side. Do not commit `.env.local`. The user-provided Gemini key is included in the Trigger.dev task payload so the worker can call Gemini; restrict access to Trigger.dev runs and payloads accordingly.
-5. Install packages:
+Copy `.env.example` to `.env.local` and fill in your actual values. Never commit `.env.local`.
 
-   ```bash
-   npm install
-   ```
+The application and Trigger.dev project need:
 
-6. Configure the same required environment variables in the Trigger.dev project. At minimum this includes `DATABASE_URL`, `APP_BASE_URL`, `KOKORO_API_URL`, `WHISPER_API_URL`, `KOKORO_VOICE`, `KOKORO_SPEED`, `WHISPER_LANGUAGE`, and the four R2 settings.
-7. Initialize/deploy Trigger.dev:
+- `DATABASE_URL`
+- `TRIGGER_SECRET_KEY`
+- `TRIGGER_PROJECT_REF`
+- `KOKORO_API_URL`
+- `WHISPER_API_URL`
+- `KOKORO_VOICE`
+- `KOKORO_SPEED`
+- `WHISPER_LANGUAGE`
+- `R2_ACCOUNT_ID`
+- `R2_ACCESS_KEY_ID`
+- `R2_SECRET_ACCESS_KEY`
+- `R2_BUCKET`
+- `R2_PUBLIC_URL`
+- `MODAL_RENDER_API_URL`
+- `MODAL_RENDER_API_TOKEN` (optional)
 
-   ```bash
-   npx trigger.dev@latest dev
-   # or
-   npx trigger.dev@latest deploy
-   ```
+`APP_BASE_URL` remains in the example for compatibility with local app configuration, but the video renderer no longer calls the Next.js host.
 
-8. Run the Next.js app:
+## 2. Initialize Neon
 
-   ```bash
-   npm run dev
-   ```
+Run the updated `db/schema.sql` in the Neon SQL Editor against the same database used by the application and Trigger.dev. It creates the job and asset tables and adds `modal_call_id` to existing `video_jobs` tables if necessary.
 
-## Database
+The Modal renderer uses the same `DATABASE_URL` to update rendering progress and asset records directly.
 
-`scene_generation_jobs` persists Trigger.dev scene-generation status, result and errors. `video_jobs` persists render-job status, stage, progress, scene plans/code, result and errors. `video_job_assets` persists audio URLs, transcript data, word-level timing data and final video URL. The schema is in `db/schema.sql`; rerun it to create the scene-generation table.
+## 3. Deploy the new Modal renderer
 
-## Important deployment note: renderer reachability
+Follow [`modal/README.md`](modal/README.md). In short:
 
-The Trigger.dev worker calls `APP_BASE_URL/api/render` and `APP_BASE_URL/api/download`. This URL must be publicly reachable by Trigger.dev and protected behind your deployment's authentication/network controls. The renderer still runs on the Next.js host because HyperFrames/Chromium/FFmpeg are local process dependencies. Do not set `APP_BASE_URL=http://localhost:3000` for a cloud Trigger.dev worker.
+```bash
+python -m pip install --upgrade modal
+modal setup
+modal deploy modal/renderer.py
+```
 
-## Audio behavior and timing
+Copy the base URL printed by Modal into `MODAL_RENDER_API_URL` in `.env.local` and the Trigger.dev environment. Do not append `/render` to the URL. No Modal Secret or API token is required; `DATABASE_URL` and R2 credentials are sent per-job from Trigger.dev.
 
-- Voice and speed are consistent across scenes via one Kokoro bulk request.
-- Audio is generated per scene, so the speaker identity is consistent but prosody can reset at each scene boundary; this is not one uninterrupted TTS utterance.
-- Whisper word timings are saved in Neon for future word-level animation synchronization.
-- Scene video duration is extended to at least the returned audio duration. Audio is muxed into the corresponding scene video.
-- The existing Whisper deployment saves the downloaded file with an `.mp4` temporary suffix even for WAV URLs. This integration uses its current endpoint as requested; verify WAV transcription against your live deployment before production use.
+## 4. Install and run Next.js
 
-## Local rendering output
+```bash
+npm install
+npm run dev
+```
 
-The renderer stores intermediate files under `data/jobs/<job-id>/` and the final MP4 under `output/final-video.mp4`. The final video is also uploaded by Trigger.dev to `R2_PUBLIC_URL/frameforge/jobs/<job-id>/output/final-video.mp4`.
+For Vercel, configure the same application environment variables in the Vercel project. Vercel serves the frontend and application API routes only; it does not render video.
 
-## Environment variables
+## 5. Configure and deploy Trigger.dev
 
-See `.env.example`. Never put R2 secrets, Neon credentials or Trigger.dev secret keys in browser code or client-side local storage.
+Configure the required variables in the Trigger.dev project's environment, including `MODAL_RENDER_API_URL` and `MODAL_RENDER_API_TOKEN`.
 
-## Limitations / operational checks
+Then run:
 
-- The Next.js renderer endpoint is a long-running HTTP request. Your hosting platform must allow a request duration long enough for all scenes. Use a persistent Node server or move the renderer to a dedicated worker if your host imposes short request timeouts.
-- The generated scene JavaScript is executable code. The existing renderer does not provide a hardened sandbox; do not expose arbitrary untrusted scene code to a public multi-tenant service.
-- Kokoro `/bulk-generate` is one sequential operation in the existing Modal deployment. Trigger.dev retries the workflow, but a network interruption after successful R2 uploads can lead to repeated synthesis unless the task reconciles existing objects.
-- Audio URL must be publicly reachable by the Whisper deployment and by the renderer host.
-- Test WAV support with the current Whisper endpoint, because the supplied deployment code uses an `.mp4` temporary filename for downloaded input.
-- No live Modal deployment calls, production credentials, database migrations, or full HyperFrames render were executed during packaging.
+```bash
+npm run trigger:dev
+```
+
+Or deploy:
+
+```bash
+npm run trigger:deploy
+```
+
+## R2 layout
+
+Each video job uses deterministic object keys:
+
+```text
+frameforge/jobs/{jobId}/
+├── scenes/
+│   ├── 001-scene-01.mp4
+│   ├── 002-scene-02.mp4
+│   └── ...
+└── output/
+    └── final-video.mp4
+```
+
+Audio files generated by Kokoro remain in their existing R2 locations. The database stores each audio URL, transcript/word timing metadata, each rendered scene URL/key, and the final video URL/key.
+
+## Modal API
+
+- `GET /health` — public health check.
+- `POST /render` — render submission receiving `database_url`, `settings`, `scenes`, and `r2_credentials`. Returns a Modal call ID.
+- `GET /status/{jobId}` — render status, progress and result from Neon using the job's database URL.
+
+## Retry and temporary-file behaviour
+
+- Modal uses deterministic scene object keys. If a retry finds a rendered scene already in R2, it downloads that scene to temporary Modal scratch storage and reuses it instead of rendering it again.
+- Matching Neon asset rows are updated on retries rather than inserting a new row every time.
+- A Modal worker uses temporary `/tmp` files for HyperFrames, FFmpeg and concat inputs. It removes the temporary job directory in a `finally` block.
+- The initial Modal worker configuration is 4 CPUs, 16 GB RAM, a 1-hour timeout and at most 2 concurrent containers. Adjust after measuring real render performance and Modal costs.
+- The current generated JavaScript is executed by Chromium. Only submit scene code produced by the trusted generation workflow and keep the Modal API token private.
+
+## Validation status
+
+The project package lock was updated and the JavaScript/Python source can be syntax-checked locally. A full production build, Modal deployment, live Neon/R2 calls and end-to-end video render require your credentials and were not executed while packaging this project.
