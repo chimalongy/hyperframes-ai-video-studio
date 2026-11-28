@@ -56,7 +56,7 @@ export default function Home() {
     setDownloadUrl("");
     setResult(null);
     setBusy("generate");
-    setProgress("Gemini is analysing your script...");
+    setProgress("Queueing scene generation on Trigger.dev...");
     try {
       const response = await fetch("/api/generate", {
         method: "POST",
@@ -64,10 +64,26 @@ export default function Home() {
         body: JSON.stringify({ script, apiKey, settings })
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Generation failed.");
-      setResult(data);
-      setExpanded(Object.fromEntries(data.scenes.map((scene, index) => [scene.id, index === 0])));
-      setProgress(`Generated ${data.scenes.length} independent scene implementations.`);
+      if (!response.ok) throw new Error(data.error || "Could not queue scene generation.");
+
+      let completed = false;
+      while (!completed) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        const statusResponse = await fetch(`/api/generate/${data.jobId}`, { cache: "no-store" });
+        const status = await statusResponse.json();
+        if (!statusResponse.ok) throw new Error(status.error || "Could not read generation status.");
+
+        if (status.status === "completed") {
+          completed = true;
+          setResult(status.result);
+          setExpanded(Object.fromEntries(status.result.scenes.map((scene, index) => [scene.id, index === 0])));
+          setProgress(`Generated ${status.result.scenes.length} independent scene implementations.`);
+        } else if (status.status === "failed") {
+          throw new Error(status.error || "Scene generation failed.");
+        } else {
+          setProgress(`Trigger.dev: ${String(status.stage).replaceAll("_", " ")}...`);
+        }
+      }
     } catch (err) {
       setError(err.message);
       setProgress("");
@@ -79,17 +95,31 @@ export default function Home() {
   async function render() {
     setError("");
     setBusy("render");
-    setProgress("Preparing independent HyperFrames scene projects...");
+    setProgress("Saving the job and starting the durable Trigger.dev workflow...");
     try {
-      const response = await fetch("/api/render", {
+      const response = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scenes: result.scenes, settings: result.settings })
+        body: JSON.stringify({ script, videoTitle: result.videoTitle, scenes: result.scenes, settings: result.settings })
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Rendering failed.");
-      setDownloadUrl(data.downloadUrl);
-      setProgress("All scenes rendered and merged successfully.");
+      if (!response.ok) throw new Error(data.error || "Could not queue video job.");
+      setProgress(`Job ${data.jobId} queued. Kokoro is generating narration for each scene...`);
+      let completed = false;
+      while (!completed) {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        const statusResponse = await fetch(`/api/jobs/${data.jobId}`, { cache: "no-store" });
+        const status = await statusResponse.json();
+        if (!statusResponse.ok) throw new Error(status.error || "Could not read job status.");
+        setProgress(`Job ${data.jobId}: ${String(status.stage).replaceAll("_"," ")}${status.progress?.completed ? ` (${status.progress.completed}/${status.progress.total})` : ""}`);
+        if (status.status === "completed") {
+          completed = true;
+          setDownloadUrl(status.result.downloadUrl);
+          setProgress("Audio generated, transcribed, synchronized and video assembled successfully.");
+        } else if (status.status === "failed") {
+          throw new Error(status.error || "Video generation failed.");
+        }
+      }
     } catch (err) {
       setError(err.message);
       setProgress("");
@@ -132,7 +162,7 @@ export default function Home() {
           Turn a script into a <span className="text-indigo-300">moving visual story.</span>
         </h1>
         <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-400 md:text-base">
-          Gemini plans the story, writes original scene code, and HyperFrames renders each scene into a finished video. No stock footage or fixed scene templates.
+          Gemini plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg assemble the final video.
         </p>
       </section>
 
@@ -160,7 +190,7 @@ export default function Home() {
               <input type="checkbox" checked={rememberKey} onChange={event => setRememberKey(event.target.checked)} className="accent-indigo-400" />
               Remember key in this browser
             </label>
-            <p className="mt-2 text-[11px] leading-5 text-slate-500">The key is sent to your local Next.js server for Gemini requests. It is not embedded in scene files. If you choose to remember it, it is stored in this browser's local storage.</p>
+            <p className="mt-2 text-[11px] leading-5 text-slate-500">The key is sent to your Next.js server and included in the Trigger.dev task payload so the worker can call Gemini. It is not embedded in scene files. If you choose to remember it, it is stored in this browser's local storage.</p>
           </div>
 
           <div className="panel rounded-2xl p-5 md:p-6">
@@ -221,7 +251,7 @@ export default function Home() {
           <div className="panel rounded-2xl p-5 md:p-6">
             <div className="mb-5 flex items-center justify-between">
               <div className="text-sm font-semibold">Production pipeline</div>
-              <span className="rounded-full border border-white/10 px-2.5 py-1 text-[10px] text-slate-500">No audio</span>
+              <span className="rounded-full border border-white/10 px-2.5 py-1 text-[10px] text-slate-500">Kokoro + Whisper audio</span>
             </div>
             <div className="space-y-4">
               <PipelineStep icon={<Layers3 size={17}/>} title="1. Script analysis" description="Gemini identifies narrative beats and creates the scene breakdown." active={busy === "generate"} done={!!result} />

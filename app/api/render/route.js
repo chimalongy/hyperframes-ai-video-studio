@@ -21,7 +21,7 @@ export async function POST(request) {
       height: Number(settings?.height) || 1920,
       fps: [24, 30, 60].includes(Number(settings?.fps)) ? Number(settings.fps) : 30
     };
-    const jobId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    const jobId = /^[a-zA-Z0-9_-]{1,80}$/.test(body.jobId || "") ? body.jobId : `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
 
     const result = await renderScenes({
       scenes,
