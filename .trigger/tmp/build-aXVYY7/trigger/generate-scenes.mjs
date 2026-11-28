@@ -34221,6 +34221,7 @@ var codeSchema = {
   },
   required: ["html", "css", "javascript", "designNotes"]
 };
+var requiredCodeFields = ["html", "css", "javascript"];
 async function mapWithLimit(items, limit, mapper) {
   const output = new Array(items.length);
   let cursor = 0;
@@ -34236,6 +34237,28 @@ async function mapWithLimit(items, limit, mapper) {
   return output;
 }
 __name(mapWithLimit, "mapWithLimit");
+async function generateCompleteSceneCode({ apiKey, prompt, scene }) {
+  let missingFields = requiredCodeFields;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const retryPrompt = attempt === 1 ? prompt : `${prompt}
+
+Your previous response left these required field(s) missing or empty: ${missingFields.join(", ")}. Return a complete implementation with non-empty HTML, CSS, and JavaScript. Keep the implementation focused and concise.`;
+    const code = await generateJson({ apiKey, prompt: retryPrompt, schema: codeSchema });
+    missingFields = requiredCodeFields.filter(
+      (field) => !code || typeof code[field] !== "string" || !code[field].trim()
+    );
+    if (missingFields.length === 0) return code;
+    logger.warn("Gemini returned incomplete scene code", {
+      sceneId: scene.id,
+      attempt,
+      missingFields
+    });
+  }
+  throw new Error(
+    `Gemini returned incomplete code for ${scene.title}; missing or empty fields: ${missingFields.join(", ")}.`
+  );
+}
+__name(generateCompleteSceneCode, "generateCompleteSceneCode");
 var generateScenes = task({
   id: "generate-scenes",
   maxDuration: 3600,
@@ -34267,19 +34290,16 @@ var generateScenes = task({
       }));
       await updateStage("generating_code");
       const scenes = await mapWithLimit(normalizedScenes, 3, async (scene, index) => {
-        const code = await generateJson({
+        const code = await generateCompleteSceneCode({
           apiKey,
+          scene,
           prompt: buildSceneCodePrompt({
             scene,
             settings,
             creativeDirection: plan.creativeDirection || "",
             previousSceneTitles: normalizedScenes.slice(0, index).map((item) => item.title)
-          }),
-          schema: codeSchema
+          })
         });
-        if (!code.html || !code.css || !code.javascript) {
-          throw new Error(`Gemini returned incomplete code for ${scene.title}.`);
-        }
         return { ...scene, code };
       });
       const result = {
