@@ -90,6 +90,7 @@ TECHNICAL CONTRACT — FOLLOW EXACTLY:
 11. Avoid tiny text. Prioritize visual communication over dense labels.
 12. Use responsive-independent pixel positioning for the exact canvas size.
 13. Do not include markdown fences. Return valid JSON only.
+14. Return one compact JSON object with no markdown fences. Inside string values, encode line breaks as \\n, embedded quotes as \\" and backslashes as \\\\. Never put raw line breaks or unescaped control characters inside a JSON string.
 
 The scene should look like a polished, premium technology documentary motion graphic, not a web dashboard.
 `;

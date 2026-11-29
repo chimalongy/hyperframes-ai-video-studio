@@ -78,7 +78,7 @@ function ActionButton({ onClick, icon, children, disabled = false }) {
 
 function SceneCard({
   scene, index, sceneCodeStatus, audioStatus, transcriptStatus, renderStatus, operationErrors,
-  isVideo, onPlan, onCode, onAudio, onTranscript, onRender
+  isVideo, onPlan, onCode, onAudio, onTranscript, onRender, onRetryCode, codeRetrying
 }) {
   return (
     <article className="rounded-xl border border-white/[.08] bg-black/20 p-4">
@@ -101,6 +101,11 @@ function SceneCard({
       <div className="flex flex-wrap gap-2">
         <ActionButton onClick={onPlan} icon={<FileText size={13} />}>Scene plan</ActionButton>
         <ActionButton onClick={onCode} icon={<Code2 size={13} />}>Code</ActionButton>
+        {onRetryCode && <ActionButton
+          onClick={onRetryCode}
+          disabled={sceneCodeStatus === "running" || codeRetrying}
+          icon={codeRetrying ? <LoaderCircle size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+        >{codeRetrying ? "Retrying code..." : "Retry code"}</ActionButton>}
         {isVideo && <>
           <ActionButton onClick={onAudio} icon={<AudioLines size={13} />}>Audio</ActionButton>
           <ActionButton onClick={onTranscript} icon={<FileText size={13} />}>Transcript</ActionButton>
@@ -372,9 +377,10 @@ export default function PipelinePage() {
       : <p className="text-sm text-slate-500">The final video is not available yet.</p>);
   }
 
-  async function retry(step) {
+  async function retry(step, sceneId) {
     if (!job) return;
-    setRetrying(step);
+    const retryKey = sceneId ? `scene_code:${sceneId}` : step;
+    setRetrying(retryKey);
     setNotice("");
     setError("");
     try {
@@ -382,11 +388,13 @@ export default function PipelinePage() {
       const response = await fetch(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ step })
+        body: JSON.stringify({ step, ...(sceneId ? { sceneId } : {}) })
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not retry this stage.");
-      setNotice(`Started a new workflow from "${step.replaceAll("_", " ")}".`);
+      setNotice(sceneId
+        ? `Started code generation for "${sceneId}".`
+        : `Started a new workflow from "${step.replaceAll("_", " ")}".`);
       await refresh();
       setDetailRefresh(value => value + 1);
     } catch (err) {
@@ -607,6 +615,8 @@ export default function PipelinePage() {
                             isVideo={job.kind === "video"}
                             onPlan={() => showScenePlan(scene, index)}
                             onCode={() => showCode(scene)}
+                            onRetryCode={job.kind === "scene" ? () => retry("scene_code", scene.id) : null}
+                            codeRetrying={retrying === `scene_code:${scene.id}`}
                             onAudio={() => showAudio(scene, audio)}
                             onTranscript={() => showTranscript(scene, transcript)}
                             onRender={() => showRendered(scene, rendered)}
