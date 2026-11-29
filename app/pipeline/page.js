@@ -1,150 +1,624 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Activity, CheckCircle2, Circle, Film, GitBranch, LoaderCircle, Play, RefreshCw, RotateCcw, XCircle } from "lucide-react";
+import {
+  Activity, AudioLines, CheckCircle2, Circle, Code2, FileText,
+  Film, GitBranch, LoaderCircle, Play, RefreshCw, RotateCcw, X, XCircle
+} from "lucide-react";
 
-const SCENE_STEPS = [
-  ["script_analysis","Script analysis","Groq plans the narrative and scene breakdown."],
-  ["scene_code","Scene code generation","Groq writes HTML, CSS and JavaScript for each scene."]
-];
-const VIDEO_STEPS = [
-  ["kokoro_audio","Narration generation","Kokoro generates the narration audio for each scene."],
-  ["whisper_transcription","Audio transcription","Whisper generates transcripts and word timings."],
-  ["modal_submission","Submit render to Modal","The scene package and audio are submitted to the renderer."],
-  ["modal_render","Render and assemble","Modal renders scene MP4s, merges them and uploads the final video to R2."],
-  ["finalize","Save final result","Neon is updated with the final video URL and completed status."]
-];
-
-function StateIcon({status}) {
-  if (status==="completed") return <CheckCircle2 size={19} className="text-emerald-400"/>;
-  if (status==="running") return <LoaderCircle size={19} className="animate-spin text-indigo-300"/>;
-  if (status==="failed") return <XCircle size={19} className="text-red-400"/>;
-  return <Circle size={19} className="text-slate-600"/>;
-}
 function time(value) {
   if (!value) return "Not started";
-  try { return new Date(value).toLocaleString(); } catch { return value; }
+  try { return new Date(value).toLocaleString(); } catch { return String(value); }
+}
+
+function pretty(value) {
+  return JSON.stringify(value ?? {}, null, 2);
+}
+
+function StatusIcon({ status, size = 18 }) {
+  if (status === "completed") return <CheckCircle2 size={size} className="shrink-0 text-emerald-400" />;
+  if (status === "running") return <LoaderCircle size={size} className="shrink-0 animate-spin text-indigo-300" />;
+  if (status === "failed") return <XCircle size={size} className="shrink-0 text-red-400" />;
+  return <Circle size={size} className="shrink-0 text-slate-600" />;
+}
+
+function StatusPill({ status }) {
+  const styles = status === "completed"
+    ? "bg-emerald-400/10 text-emerald-300"
+    : status === "failed"
+      ? "bg-red-400/10 text-red-300"
+      : status === "running"
+        ? "bg-indigo-400/10 text-indigo-200"
+        : "bg-white/[.05] text-slate-500";
+  return <span className={`rounded-full px-2.5 py-1 text-[10px] uppercase tracking-wider ${styles}`}>{status || "pending"}</span>;
+}
+
+function Connector() {
+  return <div aria-hidden="true" className="ml-[19px] h-6 border-l border-dashed border-indigo-300/20" />;
+}
+
+function FlowNode({ index, title, description, status, onOpen, onRetry, retrying, error, children }) {
+  return (
+    <div className="flex items-start gap-3 md:gap-4">
+      <div className="mt-4 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#0b1020]">
+        <StatusIcon status={status} />
+      </div>
+      <section className="min-w-0 flex-1 rounded-2xl border border-white/[.08] bg-black/15 p-4 md:p-5">
+        <div className="flex flex-wrap items-start gap-3">
+          <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left">
+            <div className="mb-1 flex flex-wrap items-center gap-2">
+              <span className="text-[10px] text-slate-600">{String(index).padStart(2, "0")}</span>
+              <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+              <StatusPill status={status} />
+            </div>
+            <p className="text-xs leading-5 text-slate-400">{description}</p>
+          </button>
+          {onRetry && (
+            <button type="button" disabled={!!retrying || status === "running"} onClick={onRetry} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.07] disabled:cursor-not-allowed disabled:opacity-40">
+              {retrying ? <LoaderCircle size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+              {retrying ? "Starting..." : "Retry stage"}
+            </button>
+          )}
+        </div>
+        {error && <p className="mt-3 rounded-lg border border-red-300/15 bg-red-400/[.05] p-2 text-xs leading-5 text-red-200">{error}</p>}
+        {children}
+      </section>
+    </div>
+  );
+}
+
+function ActionButton({ onClick, icon, children, disabled = false }) {
+  return (
+    <button type="button" onClick={onClick} disabled={disabled} className="inline-flex items-center gap-1.5 rounded-lg border border-white/[.09] px-2.5 py-2 text-[10px] text-slate-300 hover:border-indigo-300/25 hover:bg-indigo-400/[.05] disabled:cursor-not-allowed disabled:opacity-40">
+      {icon}{children}
+    </button>
+  );
+}
+
+function SceneCard({
+  scene, index, sceneCodeStatus, audioStatus, transcriptStatus, renderStatus, operationErrors,
+  isVideo, onPlan, onCode, onAudio, onTranscript, onRender
+}) {
+  return (
+    <article className="rounded-xl border border-white/[.08] bg-black/20 p-4">
+      <div className="mb-3 flex items-start gap-3">
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-400/10 font-mono text-[10px] text-indigo-200">{String(index + 1).padStart(2, "0")}</span>
+        <div className="min-w-0 flex-1">
+          <h4 className="truncate text-sm font-semibold text-slate-100">{scene.title || scene.id || `Scene ${index + 1}`}</h4>
+          <p className="mt-1 line-clamp-3 text-[11px] leading-5 text-slate-400">{scene.narration || scene.visualDescription || "Scene details are not available yet."}</p>
+        </div>
+      </div>
+      <div className="mb-3 grid grid-cols-2 gap-2 text-[10px]">
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[.025] px-2 py-1.5"><span className="text-slate-500">Code</span><StatusPill status={sceneCodeStatus} /></div>
+        {isVideo && <>
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[.025] px-2 py-1.5"><span className="text-slate-500">Audio</span><StatusPill status={audioStatus} /></div>
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[.025] px-2 py-1.5"><span className="text-slate-500">Transcript</span><StatusPill status={transcriptStatus} /></div>
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[.025] px-2 py-1.5"><span className="text-slate-500">Rendered clip</span><StatusPill status={renderStatus} /></div>
+        </>}
+      </div>
+      {operationErrors.length > 0 && <p className="mb-3 rounded-lg border border-red-300/15 bg-red-400/[.05] p-2 text-[10px] leading-5 text-red-200">{operationErrors.join(" · ")}</p>}
+      <div className="flex flex-wrap gap-2">
+        <ActionButton onClick={onPlan} icon={<FileText size={13} />}>Scene plan</ActionButton>
+        <ActionButton onClick={onCode} icon={<Code2 size={13} />}>Code</ActionButton>
+        {isVideo && <>
+          <ActionButton onClick={onAudio} icon={<AudioLines size={13} />}>Audio</ActionButton>
+          <ActionButton onClick={onTranscript} icon={<FileText size={13} />}>Transcript</ActionButton>
+          <ActionButton onClick={onRender} icon={<Film size={13} />}>Rendered clip</ActionButton>
+        </>}
+      </div>
+    </article>
+  );
+}
+
+function JsonOutput({ value }) {
+  return <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-4 font-mono text-[11px] leading-5 text-slate-300">{pretty(value)}</pre>;
 }
 
 export default function PipelinePage() {
-  const [jobs,setJobs]=useState([]);
-  const [selected,setSelected]=useState("");
-  const [loading,setLoading]=useState(true);
-  const [retrying,setRetrying]=useState("");
-  const [notice,setNotice]=useState("");
-  const [error,setError]=useState("");
-  const active=jobs.find(job=>`${job.kind}:${job.id}`===selected) || jobs[0] || null;
-  const steps=active?.kind==="scene" ? SCENE_STEPS : VIDEO_STEPS;
+  const [jobs, setJobs] = useState([]);
+  const [selected, setSelected] = useState("");
+  const [detail, setDetail] = useState(null);
+  const [listLoading, setListLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
+  const [retrying, setRetrying] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [modal, setModal] = useState(null);
+  const [detailRefresh, setDetailRefresh] = useState(0);
 
-  const refresh=useCallback(async()=>{
+  const active = jobs.find(job => `${job.kind}:${job.id}` === selected) || jobs[0] || null;
+  const job = detail?.job || null;
+  const assets = detail?.assets || [];
+  const pipeline = job?.pipeline || {};
+  const scenes = useMemo(() => {
+    if (!job) return [];
+    if (job.kind === "scene") {
+      return job.result?.scenes || job.pipeline_data?.scenes || job.pipeline_data?.plan?.scenes || [];
+    }
+    return Array.isArray(job.scenes) ? job.scenes : [];
+  }, [job]);
+  const assetByScene = useMemo(() => new Map(assets.map(asset => [`${asset.scene_id || ""}:${asset.asset_type}`, asset])), [assets]);
+
+  const refresh = useCallback(async () => {
     try {
-      const res=await fetch("/api/pipeline",{cache:"no-store"});
-      const data=await res.json();
-      if(!res.ok) throw new Error(data.error || "Could not load pipeline.");
-      setJobs(data.jobs || []);
-      setSelected(current=>current || (data.jobs?.[0] ? `${data.jobs[0].kind}:${data.jobs[0].id}` : ""));
+      const response = await fetch("/api/pipeline", { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not load pipeline.");
+      const nextJobs = data.jobs || [];
+      setJobs(nextJobs);
+      setSelected(current => current && nextJobs.some(item => `${item.kind}:${item.id}` === current)
+        ? current
+        : nextJobs[0] ? `${nextJobs[0].kind}:${nextJobs[0].id}` : "");
       setError("");
-    } catch(e) { setError(e.message); }
-    finally { setLoading(false); }
-  },[]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setListLoading(false);
+    }
+  }, []);
 
-  useEffect(()=>{
+  useEffect(() => {
     refresh();
-    const timer=setInterval(refresh,5000);
-    return ()=>clearInterval(timer);
-  },[refresh]);
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
+  }, [refresh]);
 
-  async function retry(step) {
-    if(!active) return;
-    setRetrying(step); setNotice(""); setError("");
-    try {
-      const path=active.kind==="scene" ? `/api/generate/${active.id}/retry` : `/api/jobs/${active.id}/retry`;
-      const res=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({step})});
-      const data=await res.json();
-      if(!res.ok) throw new Error(data.error || "Could not retrigger step.");
-      setNotice(`Started a new Cloudflare Workflow from "${step.replaceAll("_"," ")}".`);
-      await refresh();
-    } catch(e) { setError(e.message); }
-    finally { setRetrying(""); }
+  useEffect(() => {
+    if (!active) {
+      setDetail(null);
+      setDetailLoading(false);
+      return undefined;
+    }
+    let cancelled = false;
+    async function loadDetail() {
+      if (!detail) setDetailLoading(true);
+      try {
+        const response = await fetch(`/api/pipeline/${active.kind}/${encodeURIComponent(active.id)}`, { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not load execution details.");
+        if (!cancelled) {
+          setDetail(data);
+          setDetailError("");
+        }
+      } catch (err) {
+        if (!cancelled) setDetailError(err.message);
+      } finally {
+        if (!cancelled) setDetailLoading(false);
+      }
+    }
+    setDetail(null);
+    loadDetail();
+    const timer = setInterval(loadDetail, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [active?.kind, active?.id, detailRefresh]);
+
+  function stageStatus(key) {
+    const saved = pipeline[key]?.status;
+    if (saved) return saved;
+    if (job?.stage === key) {
+      if (job.status === "failed") return "failed";
+      if (job.status === "completed") return "completed";
+      return "running";
+    }
+    return "pending";
   }
 
-  const completed=steps.filter(([key])=>active?.pipeline?.[key]?.status==="completed").length;
-  const percent=steps.length ? Math.round(completed/steps.length*100) : 0;
+  function sceneCodeStatus(scene) {
+    const saved = pipeline[`scene_code_${scene.id}`]?.status;
+    if (saved) return saved;
+    if (scene.code || job?.pipeline_data?.sceneCode?.[scene.id]) return "completed";
+    return stageStatus("scene_code") === "running" ? "running" : "pending";
+  }
 
-  return <main className="mx-auto min-h-screen max-w-[1500px] px-5 py-7 md:px-8 md:py-10">
-    <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
-      <div className="flex items-center gap-3">
-        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-indigo-300/20 bg-indigo-400/10 text-indigo-200"><Film size={22}/></div>
-        <div><div className="text-lg font-bold">FrameForge <span className="text-indigo-300">AI</span></div><div className="text-xs text-slate-500">Production control center</div></div>
-      </div>
-      <nav className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-1 text-xs">
-        <Link href="/" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Studio</Link>
-        <Link href="/pipeline" className="rounded-lg bg-indigo-400/15 px-4 py-2 font-semibold text-indigo-200">Pipeline</Link>
-        <Link href="/settings" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Settings</Link>
-      </nav>
-    </header>
+  function assetStatus(asset, parentStatus) {
+    if (asset?.url) return "completed";
+    if (parentStatus === "running" || parentStatus === "failed") return parentStatus;
+    return "pending";
+  }
 
-    <section className="mb-7">
-      <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.18em] text-indigo-300"><GitBranch size={14}/> Workflow observability</div>
-      <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">Execution pipeline</h1>
-      <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Inspect every stage of scene generation and video production. Completed steps are retained; failed or completed steps can be rerun from that point without restarting earlier work.</p>
-    </section>
+  function transcriptStatus(scene, asset) {
+    const saved = pipeline[`whisper_transcription_${scene.id}`]?.status;
+    if (saved) return saved;
+    if (asset?.metadata) return "completed";
+    return stageStatus("whisper_transcription") === "running" || stageStatus("whisper_transcription") === "failed"
+      ? stageStatus("whisper_transcription")
+      : "pending";
+  }
 
-    {notice && <div className="mb-4 rounded-xl border border-emerald-300/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{notice}</div>}
-    {error && <div className="mb-4 rounded-xl border border-red-300/20 bg-red-400/[.07] p-3 text-sm text-red-200">{error}</div>}
+  function showModal(title, content) {
+    setModal({ title, content });
+  }
 
-    <div className="grid gap-5 lg:grid-cols-[350px_minmax(0,1fr)]">
-      <aside className="panel rounded-2xl p-4">
-        <div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-semibold">Recent executions</h2><button onClick={refresh} className="rounded-lg p-2 text-slate-400 hover:bg-white/[.06]" title="Refresh"><RefreshCw size={15}/></button></div>
-        {loading ? <div className="flex items-center gap-2 p-5 text-sm text-slate-500"><LoaderCircle size={16} className="animate-spin"/> Loading executions...</div> :
-        jobs.length===0 ? <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">No jobs yet. Generate a scene plan in Studio to start.</div> :
-        <div className="space-y-2">{jobs.map(job=>{
-          const key=`${job.kind}:${job.id}`;
-          const activeItem=selected===key;
-          return <button key={key} onClick={()=>setSelected(key)} className={`w-full rounded-xl border p-3 text-left transition ${activeItem?"border-indigo-300/30 bg-indigo-400/[.09]":"border-white/[.07] bg-black/10 hover:bg-white/[.035]"}`}>
-            <div className="mb-1 flex items-center justify-between gap-2"><span className="text-[10px] uppercase tracking-wider text-slate-500">{job.kind==="scene"?"Scene generation":"Video render"}</span><span className={`text-[10px] uppercase ${job.status==="completed"?"text-emerald-300":job.status==="failed"?"text-red-300":"text-indigo-200"}`}>{job.status}</span></div>
-            <div className="truncate text-xs font-medium text-slate-200">{job.title || job.id}</div>
-            <div className="mt-1 truncate font-mono text-[10px] text-slate-600">{job.id}</div>
-            <div className="mt-2 text-[10px] text-slate-500">{time(job.updated_at)}</div>
-          </button>
-        })}</div>}
-      </aside>
+  function showScript() {
+    showModal("Provided script", job?.script
+      ? <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap text-sm leading-7 text-slate-300">{job.script}</pre>
+      : <p className="text-sm text-slate-500">The script is not available for this execution.</p>);
+  }
 
-      <section className="panel min-h-[540px] rounded-2xl p-5 md:p-7">
-        {!active ? <div className="flex h-full min-h-[450px] flex-col items-center justify-center text-center"><Activity size={30} className="mb-3 text-slate-600"/><p className="text-sm text-slate-400">Select an execution to inspect its pipeline.</p></div> : <>
-          <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
-            <div><div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{active.kind==="scene"?"Scene generation workflow":"Video production workflow"}</div><h2 className="break-all text-lg font-semibold">{active.title || active.id}</h2><p className="mt-1 font-mono text-[10px] text-slate-500">{active.id}</p></div>
-            <div className="rounded-xl border border-white/10 px-3 py-2 text-right"><div className="text-xl font-semibold tabular-nums">{percent}%</div><div className="text-[10px] text-slate-500">{completed} of {steps.length} stages complete</div></div>
+  function showPlan() {
+    const plan = job?.kind === "scene"
+      ? job.result || job.pipeline_data?.plan
+      : { videoTitle: job?.title, settings: job?.settings, scenes };
+    showModal("Scene plan", plan
+      ? <div className="space-y-4">
+          <div className="rounded-xl border border-white/[.08] bg-black/20 p-4">
+            <h3 className="font-semibold text-slate-100">{plan.videoTitle || job?.title || "Untitled video"}</h3>
+            {plan.creativeDirection && <p className="mt-2 text-xs leading-5 text-slate-400">{plan.creativeDirection}</p>}
+            <p className="mt-2 text-[10px] text-slate-500">{scenes.length} scenes · {plan.settings?.width || job?.settings?.width || "?"}×{plan.settings?.height || job?.settings?.height || "?"}</p>
           </div>
-          <div className="mb-6 h-2 overflow-hidden rounded-full bg-white/[.06]"><div className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-cyan-300 transition-all" style={{width:`${percent}%`}}/></div>
-          <div className="space-y-3">
-            {steps.map(([key,title,description],index)=>{
-              const item=active.pipeline?.[key] || {};
-              const status=item.status || "pending";
-              const canRetry=status==="failed" || status==="completed" || (status==="pending" && active.status==="failed");
-              return <div key={key} className="rounded-xl border border-white/[.08] bg-black/15 p-4">
-                <div className="flex flex-wrap items-start gap-3">
-                  <div className="mt-0.5"><StateIcon status={status}/></div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2"><span className="text-[10px] text-slate-600">{String(index+1).padStart(2,"0")}</span><h3 className="text-sm font-semibold">{title}</h3><span className={`rounded-full px-2 py-0.5 text-[9px] uppercase tracking-wider ${status==="completed"?"bg-emerald-400/10 text-emerald-300":status==="failed"?"bg-red-400/10 text-red-300":status==="running"?"bg-indigo-400/10 text-indigo-200":"bg-white/[.05] text-slate-500"}`}>{status}</span></div>
-                    <p className="mt-1 text-xs leading-5 text-slate-400">{description}</p>
-                    {key==="modal_render" && active.progress && <p className="mt-2 text-[10px] text-cyan-200">Scene rendering: {active.progress.completedScenes ?? 0}/{active.progress.totalScenes ?? "?"}{active.progress.percentage != null ? ` · ${active.progress.percentage}%` : ""}</p>}
-                    {["scene_code","whisper_transcription"].includes(key) && <div className="mt-3 grid gap-1 sm:grid-cols-2">{Object.entries(active.pipeline || {}).filter(([childKey])=>childKey.startsWith(`${key}_scene-`)).sort(([a],[b])=>a.localeCompare(b)).map(([childKey,child])=><div key={childKey} className="flex items-center justify-between gap-2 rounded-lg bg-white/[.025] px-2.5 py-2 text-[10px]"><span className="truncate text-slate-400">{childKey.replace(`${key}_`,"")}</span><span className={child.status==="completed"?"text-emerald-300":child.status==="failed"?"text-red-300":child.status==="running"?"text-indigo-200":"text-slate-600"}>{child.status}</span></div>)}</div>}
-                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-600"><span>Updated: {time(item.updatedAt)}</span>{item.error && <span className="text-red-300">Error: {item.error}</span>}</div>
-                  </div>
-                  <button disabled={!!retrying || status==="running"} onClick={()=>retry(key)} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.07] disabled:cursor-not-allowed disabled:opacity-40" title={`Rerun from ${title}`}>
-                    {retrying===key?<LoaderCircle size={13} className="animate-spin"/>:<RotateCcw size={13}/>} Retrigger
+          {scenes.map((scene, index) => (
+            <article key={scene.id || index} className="rounded-xl border border-white/[.08] bg-black/20 p-4">
+              <h4 className="text-sm font-semibold text-slate-100">{String(index + 1).padStart(2, "0")} · {scene.title || scene.id}</h4>
+              <p className="mt-2 text-xs leading-5 text-slate-300">{scene.narration}</p>
+              <p className="mt-3 text-[10px] uppercase tracking-wider text-slate-500">Visual direction</p>
+              <p className="mt-1 text-xs leading-5 text-slate-400">{scene.visualDescription}</p>
+              <p className="mt-3 text-[10px] uppercase tracking-wider text-slate-500">Animation and transition</p>
+              <p className="mt-1 text-xs leading-5 text-slate-400">{scene.animationPlan}</p>
+              {scene.transitionOut && <p className="mt-2 text-xs text-slate-500">Transition out: {scene.transitionOut}</p>}
+            </article>
+          ))}
+        </div>
+      : <p className="text-sm text-slate-500">Scene plan has not been generated yet.</p>);
+  }
+
+  function showScenePlan(scene, index) {
+    showModal(`Scene ${String(index + 1).padStart(2, "0")} · ${scene.title || scene.id}`, (
+      <div className="space-y-4">
+        <div><h3 className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Narration</h3><p className="whitespace-pre-wrap text-sm leading-6 text-slate-300">{scene.narration || "Not available yet."}</p></div>
+        <div><h3 className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Visual direction</h3><p className="text-sm leading-6 text-slate-300">{scene.visualDescription || "Not available yet."}</p></div>
+        <div><h3 className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Animation plan</h3><p className="text-sm leading-6 text-slate-300">{scene.animationPlan || "Not available yet."}</p></div>
+        <div className="text-xs text-slate-500">Duration: {scene.duration || "—"} seconds{scene.transitionOut ? ` · Transition: ${scene.transitionOut}` : ""}</div>
+      </div>
+    ));
+  }
+
+  function showCode(scene) {
+    const code = scene.code || job?.pipeline_data?.sceneCode?.[scene.id];
+    showModal(`Generated code · ${scene.title || scene.id}`, code
+      ? <div className="space-y-4">
+          {["html", "css", "javascript", "designNotes"].map(key => (
+            <section key={key}>
+              <h3 className="mb-2 text-[10px] uppercase tracking-wider text-slate-500">{key === "designNotes" ? "Design notes" : key}</h3>
+              <pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-3 font-mono text-[11px] leading-5 text-slate-300">{code[key] || "No output."}</pre>
+            </section>
+          ))}
+        </div>
+      : <p className="text-sm text-slate-500">Code generation has not completed for this scene.</p>);
+  }
+
+  function showAudio(scene, audio) {
+    showModal(`Narration audio · ${scene.title || scene.id}`, audio?.url
+      ? <div className="space-y-4">
+          <audio controls preload="none" src={audio.url} className="w-full" />
+          <p className="text-xs text-slate-400">Duration: {audio.metadata?.duration ?? "Unknown"} seconds · Size: {audio.metadata?.size_bytes ?? "Unknown"} bytes</p>
+          <a href={audio.url} target="_blank" rel="noreferrer" className="text-xs text-indigo-300 hover:text-indigo-200">Open audio asset</a>
+        </div>
+      : <p className="text-sm text-slate-500">Narration audio is not available yet.</p>);
+  }
+
+  function showTranscript(scene, transcript) {
+    showModal(`Whisper transcript · ${scene.title || scene.id}`, transcript?.metadata
+      ? <div className="space-y-4">
+          <p className="whitespace-pre-wrap text-sm leading-6 text-slate-300">{transcript.metadata.text || "No transcript text."}</p>
+          <div className="text-xs text-slate-500">{transcript.metadata.words?.length || 0} word timings · {transcript.metadata.segments?.length || 0} segments</div>
+          {transcript.metadata.words?.length > 0 && <details>
+            <summary className="cursor-pointer text-xs text-indigo-300">View word-level timestamps</summary>
+            <div className="mt-2"><JsonOutput value={transcript.metadata.words} /></div>
+          </details>}
+          {transcript.metadata.segments?.length > 0 && <details>
+            <summary className="cursor-pointer text-xs text-indigo-300">View transcript segments</summary>
+            <div className="mt-2"><JsonOutput value={transcript.metadata.segments} /></div>
+          </details>}
+        </div>
+      : <p className="text-sm text-slate-500">Transcript is not available yet.</p>);
+  }
+
+  function showRendered(scene, rendered) {
+    showModal(`Rendered scene · ${scene.title || scene.id}`, rendered?.url
+      ? <div className="space-y-4">
+          <video controls preload="metadata" src={rendered.url} className="max-h-[65vh] w-full rounded-xl bg-black" />
+          <p className="text-xs text-slate-400">Duration: {rendered.metadata?.duration ?? "Unknown"} seconds · {rendered.metadata?.width || "?"}×{rendered.metadata?.height || "?"} · {rendered.metadata?.bytes ?? "Unknown"} bytes</p>
+        </div>
+      : <p className="text-sm text-slate-500">This scene has not been rendered yet.</p>);
+  }
+
+  function showStage(title, key) {
+    const stage = pipeline[key];
+    showModal(title, stage
+      ? <div className="space-y-4">
+          {stage.label && <p className="text-sm text-slate-300">{stage.label}</p>}
+          <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-500">
+            {stage.startedAt && <span>Started: {time(stage.startedAt)}</span>}
+            {stage.completedAt && <span>Completed: {time(stage.completedAt)}</span>}
+            {stage.sceneCount != null && <span>Scenes: {stage.sceneCount}</span>}
+          </div>
+          {stage.error && <p className="rounded-xl border border-red-300/15 bg-red-400/[.05] p-3 text-xs text-red-200">{stage.error}</p>}
+          {key === "modal_render" && job?.progress && <JsonOutput value={job.progress} />}
+          {!stage.error && <JsonOutput value={stage} />}
+        </div>
+      : <p className="text-sm text-slate-500">This stage has not started yet.</p>);
+  }
+
+  function showFinalVideo() {
+    const finalUrl = job?.result?.finalUrl || assetByScene.get(":final_video")?.url;
+    showModal("Final video", finalUrl
+      ? <div className="space-y-4">
+          <video controls preload="metadata" src={finalUrl} className="max-h-[65vh] w-full rounded-xl bg-black" />
+          <a href={finalUrl} target="_blank" rel="noreferrer" className="text-xs text-indigo-300 hover:text-indigo-200">Open final video</a>
+        </div>
+      : <p className="text-sm text-slate-500">The final video is not available yet.</p>);
+  }
+
+  async function retry(step) {
+    if (!job) return;
+    setRetrying(step);
+    setNotice("");
+    setError("");
+    try {
+      const path = job.kind === "scene" ? `/api/generate/${job.id}/retry` : `/api/jobs/${job.id}/retry`;
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ step })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not retry this stage.");
+      setNotice(`Started a new workflow from "${step.replaceAll("_", " ")}".`);
+      await refresh();
+      setDetailRefresh(value => value + 1);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRetrying("");
+    }
+  }
+
+  const overallStages = job?.kind === "scene"
+    ? ["script_analysis", "scene_code"]
+    : ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"];
+  const completedStages = overallStages.filter(key => stageStatus(key) === "completed").length;
+  const percent = overallStages.length ? Math.round(completedStages / overallStages.length * 100) : 0;
+  const planStatus = job?.kind === "scene"
+    ? stageStatus("script_analysis")
+    : scenes.length ? "completed" : "pending";
+  const topCodeStatus = stageStatus("scene_code");
+  const audioStatus = stageStatus("kokoro_audio");
+  const transcriptStatusOverall = stageStatus("whisper_transcription");
+  const submissionStatus = stageStatus("modal_submission");
+  const renderStatusOverall = stageStatus("modal_render");
+  const finalStatus = stageStatus("finalize");
+  const canRetry = (key, status) => status === "failed" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
+
+  return (
+    <main className="mx-auto min-h-screen max-w-[1500px] px-5 py-7 md:px-8 md:py-10">
+      <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-indigo-300/20 bg-indigo-400/10 text-indigo-200"><Film size={22} /></div>
+          <div><div className="text-lg font-bold">FrameForge <span className="text-indigo-300">AI</span></div><div className="text-xs text-slate-500">Production control center</div></div>
+        </div>
+        <nav className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-1 text-xs">
+          <Link href="/" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Studio</Link>
+          <Link href="/pipeline" className="rounded-lg bg-indigo-400/15 px-4 py-2 font-semibold text-indigo-200">Pipeline</Link>
+          <Link href="/settings" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Settings</Link>
+        </nav>
+      </header>
+
+      <section className="mb-7">
+        <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.18em] text-indigo-300"><GitBranch size={14} /> Workflow map</div>
+        <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">Execution pipeline</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Follow an execution from its script through scene planning, per-scene work, and final video. Select a step or scene action to inspect its saved output.</p>
+      </section>
+
+      {notice && <div className="mb-4 rounded-xl border border-emerald-300/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{notice}</div>}
+      {error && <div className="mb-4 rounded-xl border border-red-300/20 bg-red-400/[.07] p-3 text-sm text-red-200">{error}</div>}
+
+      <div className="grid items-start gap-5 lg:grid-cols-[330px_minmax(0,1fr)]">
+        <aside className="panel rounded-2xl p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold">Executions</h2>
+            <button type="button" onClick={refresh} className="rounded-lg p-2 text-slate-400 hover:bg-white/[.06]" title="Refresh executions"><RefreshCw size={15} /></button>
+          </div>
+          {listLoading ? <div className="flex items-center gap-2 p-5 text-sm text-slate-500"><LoaderCircle size={16} className="animate-spin" /> Loading executions...</div> :
+            jobs.length === 0 ? <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">No executions yet. Generate scenes in Studio to start.</div> :
+              <div className="space-y-2">{jobs.map(item => {
+                const key = `${item.kind}:${item.id}`;
+                const isSelected = (selected || `${jobs[0]?.kind}:${jobs[0]?.id}`) === key;
+                return (
+                  <button key={key} type="button" onClick={() => setSelected(key)} className={`w-full rounded-xl border p-3 text-left transition ${isSelected ? "border-indigo-300/30 bg-indigo-400/[.09]" : "border-white/[.07] bg-black/10 hover:bg-white/[.035]"}`}>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-slate-500">{item.kind === "scene" ? "Scene generation" : "Video production"}</span>
+                      <StatusPill status={item.status} />
+                    </div>
+                    <div className="truncate text-xs font-medium text-slate-200">{item.title || item.id}</div>
+                    <div className="mt-1 truncate font-mono text-[10px] text-slate-600">{item.id}</div>
+                    <div className="mt-2 text-[10px] text-slate-500">{time(item.updated_at)}</div>
                   </button>
+                );
+              })}</div>}
+        </aside>
+
+        <section className="panel min-h-[540px] rounded-2xl p-5 md:p-7">
+          {!active ? (
+            <div className="flex min-h-[450px] flex-col items-center justify-center text-center"><Activity size={30} className="mb-3 text-slate-600" /><p className="text-sm text-slate-400">Select an execution to see its flow.</p></div>
+          ) : detailLoading && !job ? (
+            <div className="flex min-h-[450px] items-center justify-center gap-2 text-sm text-slate-400"><LoaderCircle size={17} className="animate-spin" /> Loading execution details...</div>
+          ) : detailError && !job ? (
+            <div className="rounded-xl border border-red-300/20 bg-red-400/[.06] p-4 text-sm text-red-200">{detailError}</div>
+          ) : job ? (
+            <>
+              <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{job.kind === "scene" ? "Scene generation" : "Video production"}</div>
+                  <h2 className="break-all text-lg font-semibold">{job.title || job.result?.videoTitle || job.id}</h2>
+                  <p className="mt-1 font-mono text-[10px] text-slate-500">{job.id} · Updated {time(job.updated_at)}</p>
+                </div>
+                <div className="min-w-32 rounded-xl border border-white/10 px-3 py-2 text-right">
+                  <div className="text-xl font-semibold tabular-nums">{percent}%</div>
+                  <div className="text-[10px] text-slate-500">{completedStages} of {overallStages.length} main stages complete</div>
                 </div>
               </div>
-            })}
-          </div>
-          {active.error && <div className="mt-5 rounded-xl border border-red-300/20 bg-red-400/[.06] p-3 text-xs leading-5 text-red-200">{active.error}</div>}
-          {active.result?.finalUrl && <a href={active.result.finalUrl} target="_blank" rel="noreferrer" className="mt-5 inline-flex items-center gap-2 rounded-xl bg-emerald-400/10 px-4 py-3 text-xs font-semibold text-emerald-200 hover:bg-emerald-400/15"><Play size={14}/> Open final video</a>}
-          <div className="mt-6 border-t border-white/[.07] pt-4 text-[10px] text-slate-600">Workflow ID: {active.workflow_id || "Pending assignment"} · Updated {time(active.updated_at)}</div>
-        </>}
-      </section>
-    </div>
-  </main>;
+              <div className="mb-7 h-2 overflow-hidden rounded-full bg-white/[.06]"><div className="h-full rounded-full bg-gradient-to-r from-indigo-400 to-cyan-300 transition-all" style={{ width: `${percent}%` }} /></div>
+              {detailError && <p className="mb-4 text-xs text-amber-200">{detailError} Showing the last loaded details.</p>}
+
+              <div className="max-w-4xl">
+                <FlowNode index={1} title="Script provided" description={`${job.script?.length || 0} characters · click to read the full script`} status={job.script ? "completed" : "failed"} onOpen={showScript} />
+                <Connector />
+                <FlowNode
+                  index={2}
+                  title={job.kind === "scene" ? "Scene plan" : "Prepared scene plan"}
+                  description={job.kind === "scene" ? `${scenes.length} scenes planned from the script` : `${scenes.length} prepared scenes for this video job`}
+                  status={planStatus}
+                  onOpen={showPlan}
+                  error={job.kind === "scene" ? pipeline.script_analysis?.error : null}
+                  onRetry={job.kind === "scene" && canRetry("script_analysis", planStatus) ? () => retry("script_analysis") : null}
+                  retrying={retrying === "script_analysis"}
+                />
+
+                {job.kind === "scene" ? (
+                  <>
+                    <Connector />
+                    <FlowNode
+                      index={3}
+                      title="Generate scene code"
+                      description={`Create the HTML, CSS and JavaScript implementation for ${scenes.length} scenes`}
+                      status={topCodeStatus}
+                      onOpen={() => showStage("Scene code generation", "scene_code")}
+                      error={pipeline.scene_code?.error}
+                      onRetry={canRetry("scene_code", topCodeStatus) ? () => retry("scene_code") : null}
+                      retrying={retrying === "scene_code"}
+                    />
+                    <Connector />
+                  </>
+                ) : (
+                  <>
+                    <Connector />
+                    <FlowNode
+                      index={3}
+                      title="Generate narration audio"
+                      description={`${assets.filter(asset => asset.asset_type === "audio" && asset.url).length} of ${scenes.length} scene audio files available`}
+                      status={audioStatus}
+                      onOpen={() => showStage("Kokoro narration", "kokoro_audio")}
+                      error={pipeline.kokoro_audio?.error}
+                      onRetry={canRetry("kokoro_audio", audioStatus) ? () => retry("kokoro_audio") : null}
+                      retrying={retrying === "kokoro_audio"}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={4}
+                      title="Transcribe narration"
+                      description={`${assets.filter(asset => asset.asset_type === "transcript").length} of ${scenes.length} scene transcripts available`}
+                      status={transcriptStatusOverall}
+                      onOpen={() => showStage("Whisper transcription", "whisper_transcription")}
+                      error={pipeline.whisper_transcription?.error}
+                      onRetry={canRetry("whisper_transcription", transcriptStatusOverall) ? () => retry("whisper_transcription") : null}
+                      retrying={retrying === "whisper_transcription"}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={5}
+                      title="Submit render to Modal"
+                      description="Send scene code, narration audio, transcripts, and render settings to the renderer"
+                      status={submissionStatus}
+                      onOpen={() => showStage("Modal submission", "modal_submission")}
+                      error={pipeline.modal_submission?.error}
+                      onRetry={canRetry("modal_submission", submissionStatus) ? () => retry("modal_submission") : null}
+                      retrying={retrying === "modal_submission"}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={6}
+                      title="Render scenes and assemble video"
+                      description={`${job.progress?.completedScenes ?? 0} of ${job.progress?.totalScenes ?? scenes.length} scenes rendered${job.progress?.currentScene ? ` · current: ${job.progress.currentScene}` : ""}`}
+                      status={renderStatusOverall}
+                      onOpen={() => showStage("Modal rendering", "modal_render")}
+                      error={pipeline.modal_render?.error}
+                      onRetry={canRetry("modal_render", renderStatusOverall) ? () => retry("modal_render") : null}
+                      retrying={retrying === "modal_render"}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={7}
+                      title="Finalize and save video"
+                      description={job.result?.finalUrl ? "Final video is ready in Cloudflare R2" : "Save the final result and mark the video job complete"}
+                      status={finalStatus}
+                      onOpen={showFinalVideo}
+                      error={pipeline.finalize?.error}
+                      onRetry={canRetry("finalize", finalStatus) ? () => retry("finalize") : null}
+                      retrying={retrying === "finalize"}
+                    />
+                  </>
+                )}
+
+                <Connector />
+                <section className="ml-[52px] rounded-2xl border border-indigo-300/15 bg-indigo-400/[.035] p-4 md:p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-100">Scene-by-scene operations</h3>
+                      <p className="mt-1 text-xs text-slate-500">{scenes.length} scenes · select an action to inspect its saved output</p>
+                    </div>
+                    {job.kind === "video" && job.result?.finalUrl && <ActionButton onClick={showFinalVideo} icon={<Play size={13} />}>Final video</ActionButton>}
+                  </div>
+                  {scenes.length ? (
+                    <div className="grid gap-3 xl:grid-cols-2">
+                      {scenes.map((scene, index) => {
+                        const audio = assetByScene.get(`${scene.id}:audio`);
+                        const transcript = assetByScene.get(`${scene.id}:transcript`);
+                        const rendered = assetByScene.get(`${scene.id}:rendered_scene`);
+                        const codeStatus = sceneCodeStatus(scene);
+                        const codeError = pipeline[`scene_code_${scene.id}`]?.error;
+                        const transcriptError = pipeline[`whisper_transcription_${scene.id}`]?.error;
+                        const operationErrors = [
+                          codeError && `Code: ${codeError}`,
+                          transcriptError && `Transcript: ${transcriptError}`
+                        ].filter(Boolean);
+                        return (
+                          <SceneCard
+                            key={scene.id || index}
+                            scene={scene}
+                            index={index}
+                            sceneCodeStatus={codeStatus}
+                            audioStatus={assetStatus(audio, audioStatus)}
+                            transcriptStatus={transcriptStatus(scene, transcript)}
+                            renderStatus={assetStatus(rendered, renderStatusOverall)}
+                            operationErrors={operationErrors}
+                            isVideo={job.kind === "video"}
+                            onPlan={() => showScenePlan(scene, index)}
+                            onCode={() => showCode(scene)}
+                            onAudio={() => showAudio(scene, audio)}
+                            onTranscript={() => showTranscript(scene, transcript)}
+                            onRender={() => showRendered(scene, rendered)}
+                          />
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="rounded-xl border border-dashed border-white/10 p-5 text-center text-xs text-slate-500">Scenes will appear here after the scene plan is created.</p>
+                  )}
+                </section>
+              </div>
+              {job.error && <div className="mt-6 rounded-xl border border-red-300/20 bg-red-400/[.06] p-3 text-xs leading-5 text-red-200"><strong>Execution error:</strong> {job.error}</div>}
+              <div className="mt-6 border-t border-white/[.07] pt-4 text-[10px] text-slate-600">Workflow ID: {job.workflow_id || "Pending assignment"} · Refreshes automatically</div>
+            </>
+          ) : null}
+        </section>
+      </div>
+
+      {modal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" onMouseDown={event => { if (event.target === event.currentTarget) setModal(null); }}>
+          <section role="dialog" aria-modal="true" aria-labelledby="pipeline-modal-title" className="max-h-[90vh] w-full max-w-3xl overflow-hidden rounded-2xl border border-white/10 bg-[#0d1220] shadow-2xl">
+            <header className="flex items-center justify-between gap-4 border-b border-white/[.08] px-5 py-4">
+              <h2 id="pipeline-modal-title" className="text-sm font-semibold text-slate-100">{modal.title}</h2>
+              <button type="button" onClick={() => setModal(null)} aria-label="Close dialog" className="rounded-lg p-2 text-slate-400 hover:bg-white/[.06]"><X size={17} /></button>
+            </header>
+            <div className="max-h-[calc(90vh-65px)] overflow-auto p-5">{modal.content}</div>
+          </section>
+        </div>
+      )}
+    </main>
+  );
 }
