@@ -1,0 +1,17 @@
+name = "frameforge-workflows"
+main = "worker.js"
+compatibility_date = "2026-11-29"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[[workflows]]
+name = "frameforge-video-pipeline"
+binding = "FRAMEFORGE_WORKFLOW"
+class_name = "FrameForgeWorkflow"
+
+[workflows.concurrency]
+limit = 3
+

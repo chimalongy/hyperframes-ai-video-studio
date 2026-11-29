@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export async function GET(_request, { params }) {
   try {
     const { id } = await params;
-    const rows = await db()`SELECT id,status,stage,result,error,created_at,updated_at FROM scene_generation_jobs WHERE id=${id}`;
+    const rows = await db()`SELECT id,status,stage,pipeline,workflow_id,result,error,created_at,updated_at FROM scene_generation_jobs WHERE id=${id}`;
     if (!rows.length) {
       return NextResponse.json({ error: "Generation job not found." }, { status: 404 });
     }

@@ -1,0 +1,505 @@
+import { WorkflowEntrypoint } from "cloudflare:workers";
+import { neon } from "@neondatabase/serverless";
+import { buildScenePlanPrompt, buildSceneCodePrompt } from "./prompts.js";
+
+const STAGE_ORDER = {
+  scene: ["script_analysis", "scene_code"],
+  video: ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"]
+};
+
+function database(env) {
+  if (!env.DATABASE_URL) throw new Error("DATABASE_URL is not configured on the Cloudflare Worker.");
+  return neon(env.DATABASE_URL);
+}
+function response(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+function required(value, name) {
+  if (!value) throw new Error(`${name} is not configured.`);
+  return value;
+}
+async function jsonRequest(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { "content-type": "application/json", ...(options.headers || {}) }
+  });
+  const raw = await res.text();
+  let data;
+  try { data = JSON.parse(raw); } catch { data = { error: raw.slice(0, 1200) }; }
+  if (!res.ok) throw new Error(`${url} returned ${res.status}: ${data.detail || data.error || raw.slice(0, 500)}`);
+  return data;
+}
+async function geminiJson(apiKey, prompt, schema, model) {
+  const modelName = model || "gemini-2.5-flash";
+  let result;
+  try {
+    result = await jsonRequest(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: schema,
+            temperature: 0.7
+          }
+        })
+      }
+    );
+  } catch (error) {
+    const safeMessage = String(error.message || error)
+      .replaceAll(apiKey, "[redacted]")
+      .replaceAll(encodeURIComponent(apiKey), "[redacted]");
+    throw new Error(safeMessage);
+  }
+  const text = result.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("") || "";
+  try { return JSON.parse(text); }
+  catch {
+    const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+    try { return JSON.parse(cleaned); }
+    catch { throw new Error("Gemini returned invalid JSON."); }
+  }
+}
+async function markStep(env, kind, id, key, state, extra = {}) {
+  const sql = database(env);
+  const table = kind === "scene" ? "scene_generation_jobs" : "video_jobs";
+  const entry = { status: state, updatedAt: new Date().toISOString(), ...extra };
+  if (kind === "scene") {
+    await sql`UPDATE scene_generation_jobs SET pipeline=COALESCE(pipeline,'{}'::jsonb)||${JSON.stringify({[key]:entry})}::jsonb,stage=${key},status=${state === "failed" ? "failed" : state === "completed" ? "running" : "running"},updated_at=NOW() WHERE id=${id}`;
+  } else {
+    await sql`UPDATE video_jobs SET pipeline=COALESCE(pipeline,'{}'::jsonb)||${JSON.stringify({[key]:entry})}::jsonb,stage=${key},status=${state === "failed" ? "failed" : state === "completed" ? "running" : "running"},updated_at=NOW() WHERE id=${id}`;
+  }
+}
+async function stepRun(step, env, kind, id, key, label, fn) {
+  await markStep(env, kind, id, key, "running", { label, startedAt: new Date().toISOString() });
+  try {
+    const value = await step.do(key, { retries: { limit: 2, delay: "10 seconds", backoff: "exponential" } }, fn);
+    await markStep(env, kind, id, key, "completed", { label, completedAt: new Date().toISOString() });
+    return value;
+  } catch (error) {
+    await markStep(env, kind, id, key, "failed", { label, error: String(error.message || error) });
+    throw error;
+  }
+}
+
+const planSchema = {
+  type: "OBJECT",
+  properties: {
+    videoTitle: { type: "STRING" },
+    creativeDirection: { type: "STRING" },
+    scenes: { type: "ARRAY", items: { type: "OBJECT", properties: {
+      id: { type: "STRING" }, title: { type: "STRING" }, narration: { type: "STRING" },
+      visualDescription: { type: "STRING" }, animationPlan: { type: "STRING" },
+      duration: { type: "NUMBER" }, transitionOut: { type: "STRING" }
+    }, required: ["id","title","narration","visualDescription","animationPlan","duration","transitionOut"] } }
+  },
+  required: ["videoTitle","creativeDirection","scenes"]
+};
+const codeSchema = { type: "OBJECT", properties: {
+  html: { type: "STRING" }, css: { type: "STRING" }, javascript: { type: "STRING" }, designNotes: { type: "STRING" }
+}, required: ["html","css","javascript","designNotes"] };
+
+async function saveAsset(sql, { jobId, sceneId, assetType, url = null, storageKey = null, metadata = {} }) {
+  const updated = await sql`UPDATE video_job_assets SET url=${url},storage_key=${storageKey},metadata=${JSON.stringify(metadata)}::jsonb
+    WHERE job_id=${jobId} AND scene_id IS NOT DISTINCT FROM ${sceneId} AND asset_type=${assetType} RETURNING id`;
+  if (!updated.length) await sql`INSERT INTO video_job_assets(job_id,scene_id,asset_type,url,storage_key,metadata)
+    VALUES (${jobId},${sceneId},${assetType},${url},${storageKey},${JSON.stringify(metadata)}::jsonb)`;
+}
+async function loadAssets(sql, jobId) {
+  const rows = await sql`SELECT scene_id,asset_type,url,storage_key,metadata FROM video_job_assets WHERE job_id=${jobId}`;
+  return new Map(rows.map(row => [`${row.scene_id || ""}:${row.asset_type}`, row]));
+}
+async function saveAudioAssetsBatch(sql, jobId, audios, scenes) {
+  const records = audios.map(audio => {
+    const scene = scenes[Number(audio.scene_index) - 1];
+    if (!scene || !audio.success || !audio.public_url) {
+      throw new Error(`Kokoro audio failed for scene ${audio.scene_index}.`);
+    }
+    return {
+      scene_id:scene.id,
+      url:audio.public_url,
+      storage_key:audio.r2_key || null,
+      metadata:{duration:audio.duration ?? null,size_bytes:audio.size_bytes ?? null}
+    };
+  });
+  await sql`
+    WITH input AS (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(records)}::jsonb)
+        AS x(scene_id text,url text,storage_key text,metadata jsonb)
+    ),
+    updated AS (
+      UPDATE video_job_assets AS a
+      SET url=i.url,storage_key=i.storage_key,metadata=i.metadata
+      FROM input AS i
+      WHERE a.job_id=${jobId} AND a.scene_id=i.scene_id AND a.asset_type='audio'
+      RETURNING a.scene_id
+    )
+    INSERT INTO video_job_assets(job_id,scene_id,asset_type,url,storage_key,metadata)
+    SELECT ${jobId},i.scene_id,'audio',i.url,i.storage_key,i.metadata
+    FROM input AS i
+    WHERE NOT EXISTS (SELECT 1 FROM updated AS u WHERE u.scene_id=i.scene_id)
+  `;
+}
+function credentials(env) {
+  return {
+    account_id: required(env.R2_ACCOUNT_ID, "R2_ACCOUNT_ID"),
+    access_key_id: required(env.R2_ACCESS_KEY_ID, "R2_ACCESS_KEY_ID"),
+    secret_access_key: required(env.R2_SECRET_ACCESS_KEY, "R2_SECRET_ACCESS_KEY"),
+    bucket: env.R2_BUCKET || "hyperframes-ai-video-studio",
+    public_url: required(env.R2_PUBLIC_URL, "R2_PUBLIC_URL")
+  };
+}
+
+async function notifyParent(env, parentWorkflowId, type, payload) {
+  if (!parentWorkflowId) return;
+  try {
+    const parent = await env.FRAMEFORGE_WORKFLOW.get(parentWorkflowId);
+    await parent.sendEvent({ type, payload });
+  } catch (error) {
+    console.error("Could not notify parent Workflow", String(error.message || error));
+  }
+}
+
+export class FrameForgeWorkflow extends WorkflowEntrypoint {
+  async run(event, step) {
+    const p = event.payload;
+    // All application configuration is passed in the workflow payload from the Next.js app environment.
+    // The only platform binding used here is FRAMEFORGE_WORKFLOW.
+    const env = Object.assign({}, p.config || {}, { FRAMEFORGE_WORKFLOW: this.env.FRAMEFORGE_WORKFLOW });
+    const sql = database(env);
+    const kind = p.kind;
+    const id = p.jobId;
+
+    if (kind === "scene_code_child") {
+      const childKey = `scene_code_${p.scene.id}`;
+      try {
+        await stepRun(step, env, "scene", id, childKey, `Generate code: ${p.scene.title}`, async () => {
+          const apiKey = required(env.GEMINI_API_KEY, "GEMINI_API_KEY");
+          const prompt = buildSceneCodePrompt({
+            scene: p.scene,
+            settings: p.settings,
+            creativeDirection: p.creativeDirection || "",
+            previousSceneTitles: p.previousSceneTitles || []
+          });
+          let code;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            code = await geminiJson(apiKey, attempt ? `${prompt}\nReturn complete non-empty html, css and javascript fields.` : prompt, codeSchema, env.GEMINI_MODEL);
+            if (["html","css","javascript"].every(key => typeof code[key] === "string" && code[key].trim())) break;
+          }
+          if (!code || !["html","css","javascript"].every(key => typeof code[key] === "string" && code[key].trim())) {
+            throw new Error(`Gemini returned incomplete code for ${p.scene.title}.`);
+          }
+          const codeJson = JSON.stringify({ [p.scene.id]: code });
+          await sql`UPDATE scene_generation_jobs
+            SET pipeline_data=jsonb_set(COALESCE(pipeline_data,'{}'::jsonb),'{sceneCode}',
+              COALESCE(pipeline_data->'sceneCode','{}'::jsonb)||${codeJson}::jsonb,true)
+            WHERE id=${id}`;
+          return { sceneId:p.scene.id };
+        });
+        await notifyParent(env, p.parentWorkflowId, `scene-code-${p.scene.id}`, { sceneId:p.scene.id, status:"completed" });
+        return { sceneId:p.scene.id, status:"completed" };
+      } catch (error) {
+        await markStep(env, "scene", id, childKey, "failed", { error:String(error.message || error) });
+        await notifyParent(env, p.parentWorkflowId, `scene-code-${p.scene.id}`, { sceneId:p.scene.id, status:"failed", error:String(error.message || error) });
+        throw error;
+      }
+    }
+
+    if (kind === "transcript_child") {
+      const childKey = `whisper_transcription_${p.sceneId}`;
+      try {
+        await stepRun(step, env, "video", id, childKey, `Transcribe: ${p.sceneId}`, async () => {
+          const whisper = required(env.WHISPER_API_URL, "WHISPER_API_URL").replace(/\/$/, "");
+          const raw = await jsonRequest(`${whisper}/transcribe`, {
+            method:"POST",
+            body:JSON.stringify({ url:p.audio.url, language:p.language || env.WHISPER_LANGUAGE || "en" })
+          });
+          const transcript = { text:raw.text || "", words:raw.words || [], segments:raw.segments || [] };
+          await saveAsset(sql, { jobId:id, sceneId:p.sceneId, assetType:"transcript", metadata:transcript });
+          return { sceneId:p.sceneId, wordCount:transcript.words.length };
+        });
+        await notifyParent(env, p.parentWorkflowId, `transcript-${p.sceneId}`, { sceneId:p.sceneId, status:"completed" });
+        return { sceneId:p.sceneId, status:"completed" };
+      } catch (error) {
+        await markStep(env, "video", id, childKey, "failed", { error:String(error.message || error) });
+        await notifyParent(env, p.parentWorkflowId, `transcript-${p.sceneId}`, { sceneId:p.sceneId, status:"failed", error:String(error.message || error) });
+        throw error;
+      }
+    }
+
+    const startAt = p.startAt || (kind === "scene" ? "script_analysis" : "kokoro_audio");
+    const order = STAGE_ORDER[kind];
+    if (!order || !id || !order.includes(startAt)) throw new Error("Invalid workflow payload.");
+    const shouldRun = key => order.indexOf(key) >= order.indexOf(startAt);
+    let currentStage = startAt;
+
+    try {
+      if (kind === "scene") {
+        const rows = await sql`SELECT id,script,result,pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
+        if (!rows.length) throw new Error(`Scene generation job ${id} not found.`);
+        const job = rows[0];
+        const apiKey = required(env.GEMINI_API_KEY, "GEMINI_API_KEY");
+        const settings = p.settings || job.pipeline_data?.settings || {};
+        let plan = job.pipeline_data?.plan || null;
+
+        if (shouldRun("script_analysis")) {
+          currentStage = "script_analysis";
+          plan = await stepRun(step, env, kind, id, "script_analysis", "Gemini script analysis", async () => {
+            const generated = await geminiJson(apiKey, buildScenePlanPrompt(job.script, settings), planSchema, env.GEMINI_MODEL);
+            if (!Array.isArray(generated.scenes) || !generated.scenes.length || generated.scenes.length > 40) {
+              throw new Error("Gemini must return between 1 and 40 scenes.");
+            }
+            generated.scenes = generated.scenes.map((scene, i) => ({
+              ...scene, id:`scene-${String(i + 1).padStart(2,"0")}`,
+              duration:Math.min(20,Math.max(3,Number(scene.duration)||settings.sceneSeconds||7))
+            }));
+            await sql`UPDATE scene_generation_jobs SET pipeline_data=COALESCE(pipeline_data,'{}'::jsonb)||${JSON.stringify({plan:generated,settings,sceneCode:{}})}::jsonb WHERE id=${id}`;
+            return generated;
+          });
+        }
+        if (!plan) {
+          const fresh = await sql`SELECT pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
+          plan = fresh[0]?.pipeline_data?.plan;
+        }
+        if (!plan) throw new Error("Scene plan is missing. Retry script analysis first.");
+
+        if (shouldRun("scene_code")) {
+          currentStage = "scene_code";
+          await markStep(env, kind, id, "scene_code", "running", { label:"Generate each scene implementation" });
+          await step.do("spawn-scene-code-workers", async () => {
+            const instances = plan.scenes.map((scene,index) => ({
+              id:`${event.instanceId}-code-${scene.id}`.slice(0,100),
+              params:{
+                kind:"scene_code_child", jobId:id, parentWorkflowId:event.instanceId,
+                apiKey, config:p.config, scene, settings, creativeDirection:plan.creativeDirection || "",
+                previousSceneTitles:plan.scenes.slice(0,index).map(item=>item.title)
+              }
+            }));
+            const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
+            const fatal = batch.errors.filter(error=>error.code!==10405);
+            if (fatal.length) throw new Error(`Could not start scene code workers: ${fatal.map(error=>error.message).join("; ")}`);
+            return { count:instances.length };
+          });
+          for (let index = 0; index < plan.scenes.length; index++) {
+            const scene = plan.scenes[index];
+            const result = await step.waitForEvent(`wait-code-${scene.id}`, {
+              type:`scene-code-${scene.id}`,
+              timeout:"2 hours"
+            });
+            if (result.payload?.status !== "completed") {
+              throw new Error(result.payload?.error || `Scene code generation failed for ${scene.id}.`);
+            }
+          }
+          const saved = await sql`SELECT pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
+          const codeMap = saved[0]?.pipeline_data?.sceneCode || {};
+          const completed = plan.scenes.map(scene => {
+            const code = codeMap[scene.id];
+            if (!code) throw new Error(`Generated code was not saved for ${scene.id}.`);
+            return { ...scene, code };
+          });
+          const result = {
+            videoTitle:plan.videoTitle || "Untitled video",
+            creativeDirection:plan.creativeDirection || "",
+            settings,
+            scenes:completed
+          };
+          await sql`UPDATE scene_generation_jobs SET result=${JSON.stringify(result)}::jsonb,
+            pipeline_data=COALESCE(pipeline_data,'{}'::jsonb)||${JSON.stringify({scenes:completed})}::jsonb
+            WHERE id=${id}`;
+          await markStep(env, kind, id, "scene_code", "completed", { label:"All scene implementations generated", sceneCount:completed.length });
+        }
+        await sql`UPDATE scene_generation_jobs SET status='completed',stage='completed',error=NULL,updated_at=NOW() WHERE id=${id}`;
+        return { jobId:id, scenes:plan.scenes.length, status:"completed" };
+      }
+
+      const jobs = await sql`SELECT * FROM video_jobs WHERE id=${id}`;
+      if (!jobs.length) throw new Error(`Video job ${id} not found.`);
+      const job = jobs[0];
+      const scenes = Array.isArray(job.scenes) ? job.scenes : [];
+      if (!scenes.length) throw new Error("The video job has no scenes.");
+      const creds = credentials(env);
+      let assets = await loadAssets(sql, id);
+
+      if (shouldRun("kokoro_audio")) {
+        currentStage = "kokoro_audio";
+        await stepRun(step, env, kind, id, "kokoro_audio", "Generate narration with Kokoro", async () => {
+          const missing = [];
+          for (let i=0;i<scenes.length;i++) {
+            if (!assets.get(`${scenes[i].id}:audio`)?.url) {
+              missing.push({ scene_index:i+1, text:scenes[i].narration, audio_text:scenes[i].narration });
+            }
+          }
+          if (!missing.length) return { reused:scenes.length };
+          const base = required(env.KOKORO_API_URL,"KOKORO_API_URL").replace(/\/$/,"");
+          const result = await jsonRequest(`${base}/bulk-generate`, {
+            method:"POST",
+            body:JSON.stringify({
+              voice:env.KOKORO_VOICE || "af_heart",
+              speed:Number(env.KOKORO_SPEED || 1),
+              channel_slug:"frameforge", topic_slug:id, scenes:missing, r2_credentials:creds
+            })
+          });
+          if (!result.success || !Array.isArray(result.audios)) throw new Error("Kokoro did not return successful scene audio.");
+          await saveAudioAssetsBatch(sql,id,result.audios,scenes);
+          return { generated:result.audios.length };
+        });
+      }
+
+      if (shouldRun("whisper_transcription")) {
+        currentStage = "whisper_transcription";
+        await markStep(env, kind, id, "whisper_transcription", "running", { label:"Transcribe each scene with Whisper" });
+        assets = await loadAssets(sql,id);
+        const missing = scenes.filter(scene => !assets.get(`${scene.id}:transcript`)?.metadata?.text);
+        await step.do("spawn-whisper-workers", async () => {
+          const instances = missing.map(scene => {
+            const audio = assets.get(`${scene.id}:audio`);
+            if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}; run Kokoro audio first.`);
+            return {
+              id:`${event.instanceId}-whisper-${scene.id}`.slice(0,100),
+              params:{kind:"transcript_child",jobId:id,sceneId:scene.id,audio:{url:audio.url},
+                language:env.WHISPER_LANGUAGE || "en",parentWorkflowId:event.instanceId,config:p.config}
+            };
+          });
+          if (!instances.length) return { count:0 };
+          const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
+          const fatal = batch.errors.filter(error=>error.code!==10405);
+          if (fatal.length) throw new Error(`Could not start transcription workers: ${fatal.map(error=>error.message).join("; ")}`);
+          return { count:instances.length };
+        });
+        for (const scene of missing) {
+          const result = await step.waitForEvent(`wait-transcript-${scene.id}`, {
+            type:`transcript-${scene.id}`,
+            timeout:"2 hours"
+          });
+          if (result.payload?.status !== "completed") {
+            throw new Error(result.payload?.error || `Whisper transcription failed for ${scene.id}.`);
+          }
+        }
+        await markStep(env, kind, id, "whisper_transcription", "completed", {
+          label:"All scene transcripts generated", sceneCount:scenes.length
+        });
+      }
+
+      assets = await loadAssets(sql,id);
+      const enriched = scenes.map(scene => {
+        const audio = assets.get(`${scene.id}:audio`);
+        const transcript = assets.get(`${scene.id}:transcript`)?.metadata || {};
+        if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}.`);
+        return {
+          ...scene,
+          audio:{url:audio.url,r2Key:audio.storage_key || null,duration:audio.metadata?.duration || null},
+          transcript
+        };
+      });
+
+      let submission = null;
+      if (shouldRun("modal_submission") || startAt === "modal_render") {
+        currentStage = "modal_submission";
+        submission = await stepRun(step, env, kind, id, "modal_submission", "Submit render to Modal", async () => {
+          const url = required(env.MODAL_RENDER_API_URL,"MODAL_RENDER_API_URL").replace(/\/$/,"");
+          const headers = {};
+          const callbackUrl = `${required(p.workerPublicUrl,"worker public URL").replace(/\/$/,"")}/modal-callback`;
+          const accepted = await jsonRequest(`${url}/render`, {
+            method:"POST", headers,
+            body:JSON.stringify({
+              jobId:id, database_url:env.DATABASE_URL, settings:job.settings || {},
+              scenes:enriched, r2_credentials:creds,
+              workflow_id:event.instanceId, callback_url:callbackUrl
+            })
+          });
+          if (accepted.status === "completed") {
+            return { completedResult:accepted.result || null };
+          }
+          return { accepted:true };
+        });
+      }
+
+      if (shouldRun("modal_render")) {
+        currentStage = "modal_render";
+        await markStep(env, kind, id, "modal_render", "running", { label:"Waiting for Modal rendering and assembly" });
+        let finalResult = submission?.completedResult || null;
+        if (!finalResult?.finalUrl) {
+          const completedEvent = await step.waitForEvent("wait-for-modal-render", {
+            type:"modal-render-complete",
+            timeout:"55 minutes"
+          });
+          if (completedEvent.payload?.status !== "completed") {
+            throw new Error(completedEvent.payload?.error || "Modal rendering failed.");
+          }
+          finalResult = completedEvent.payload.result;
+        }
+        if (!finalResult?.finalUrl) throw new Error("Modal did not return a final video URL.");
+        await markStep(env, kind, id, "modal_render", "completed", {
+          label:"Modal rendering and assembly completed", finalUrl:finalResult.finalUrl
+        });
+        await sql`UPDATE video_jobs SET result=${JSON.stringify(finalResult)}::jsonb WHERE id=${id}`;
+      }
+
+      if (shouldRun("finalize")) {
+        currentStage = "finalize";
+        await stepRun(step, env, kind, id, "finalize", "Finalize video job", async () => {
+          const current = await sql`SELECT result FROM video_jobs WHERE id=${id}`;
+          if (!current[0]?.result?.finalUrl) throw new Error("Modal final video URL is not available.");
+          await sql`UPDATE video_jobs SET status='completed',stage='completed',error=NULL,
+            progress=${JSON.stringify({completedScenes:scenes.length,totalScenes:scenes.length,percentage:100})}::jsonb,
+            updated_at=NOW() WHERE id=${id}`;
+          return { finalUrl:current[0].result.finalUrl };
+        });
+      }
+      return { jobId:id, status:"completed" };
+    } catch (error) {
+      const message = String(error.message || error);
+      await markStep(env, kind, id, currentStage, "failed", { error:message });
+      if (kind === "scene") await sql`UPDATE scene_generation_jobs SET status='failed',stage=${currentStage},error=${message},updated_at=NOW() WHERE id=${id}`;
+      else await sql`UPDATE video_jobs SET status='failed',stage=${currentStage},error=${message},updated_at=NOW() WHERE id=${id}`;
+      throw error;
+    }
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/health") return response({ ok:true, service:"frameforge-cloudflare-workflows" });
+    try {
+      if (request.method === "POST" && url.pathname === "/modal-callback") {
+        const body = await request.json();
+        const workflowId = required(body.workflowId, "workflowId");
+        const instance = await env.FRAMEFORGE_WORKFLOW.get(workflowId);
+        await instance.sendEvent({
+          type:"modal-render-complete",
+          payload:{ status:body.status, result:body.result || null, error:body.error || null }
+        });
+        return response({ accepted:true, workflowId });
+      }
+      if (request.method === "POST" && ["/start-scene","/start-video","/retry"].includes(url.pathname)) {
+        const body = await request.json();
+        const kind = url.pathname === "/start-scene" ? "scene" : url.pathname === "/start-video" ? "video" : body.kind;
+        const jobId = required(body.jobId, "jobId");
+        const startAt = body.startAt || (kind === "scene" ? "script_analysis" : "kokoro_audio");
+        const allowed = STAGE_ORDER[kind];
+        if (!allowed || !allowed.includes(startAt)) return response({ error:"Invalid workflow kind or start stage." }, 400);
+        const instanceId = `${kind}-${jobId}-${crypto.randomUUID().slice(0,8)}`.slice(0,100);
+        if (!body.config || typeof body.config !== "object") return response({ error:"Application environment configuration was not supplied." }, 400);
+        const runtimeEnv = Object.assign({}, env, body.config);
+        const instance = await env.FRAMEFORGE_WORKFLOW.create({
+          id: instanceId,
+          params: { ...body, kind, jobId, startAt, workerPublicUrl:url.origin }
+        });
+        const sql = database(runtimeEnv);
+        if (kind === "scene") await sql`UPDATE scene_generation_jobs SET workflow_id=${instance.id},updated_at=NOW() WHERE id=${jobId}`;
+        else await sql`UPDATE video_jobs SET workflow_id=${instance.id},updated_at=NOW() WHERE id=${jobId}`;
+        return response({ workflowId:instance.id, jobId, status:"queued" }, 202);
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/status/")) {
+        const id = decodeURIComponent(url.pathname.split("/").pop());
+        const instance = await env.FRAMEFORGE_WORKFLOW.get(id);
+        return response(await instance.status());
+      }
+      return response({ error:"Not found" }, 404);
+    } catch (error) {
+      return response({ error:String(error.message || error) }, 500);
+    }
+  }
+};

@@ -3,8 +3,8 @@
 Deploy from the repository root with:
     modal deploy modal/renderer.py
 
-DATABASE_URL is passed directly as a parameter in the render payload from Trigger.dev,
-eliminating the need for a Modal Secret. R2 credentials are supplied by Trigger.dev
+DATABASE_URL is passed directly as a parameter in the render payload from the Cloudflare Workflow,
+eliminating the need for a Modal Secret. R2 credentials are supplied by the Cloudflare Workflow
 in the POST /render payload and are never logged.
 
 GSAP 3.14.2 is bundled directly into the container image at /opt/gsap/gsap.min.js
@@ -82,9 +82,6 @@ api_image = (
     .pip_install("fastapi[standard]", "psycopg[binary]")
 )
 
-# Modal Dict mapping jobId -> database_url to enable status queries without secrets
-job_databases = modal.Dict.from_name("frameforge-job-db", create_if_missing=True)
-
 
 def _db_connection(database_url: str):
     import psycopg
@@ -155,6 +152,32 @@ def _r2_client(credentials: dict[str, Any]):
 
 def _public_url(base_url: str, key: str) -> str:
     return f"{base_url}/{urllib.parse.quote(key, safe='/')}"
+
+
+def _notify_workflow(payload: dict[str, Any], status: str, result: dict[str, Any] | None = None, error: str | None = None) -> None:
+    callback_url = payload.get("callback_url")
+    workflow_id = payload.get("workflow_id")
+    if not callback_url or not workflow_id:
+        return
+    body = json.dumps({
+        "workflowId": workflow_id,
+        "status": status,
+        "result": result,
+        "error": error,
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        str(callback_url),
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            response.read()
+    except Exception as callback_error:
+        # The render result is already persisted in Neon; a callback failure must
+        # not turn a successful render into a failed render.
+        print(f"Workflow callback delivery failed: {str(callback_error)[:500]}")
 
 
 def _safe_id(value: Any) -> str:
@@ -280,13 +303,13 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("FPS must be 24, 30 or 60.")
 
     credentials = payload.get("r2_credentials") or {}
-    s3, bucket, public_base = _r2_client(credentials)
     root = Path(tempfile.mkdtemp(prefix=f"frameforge-{job_id[:12]}-"))
     scene_files: list[Path] = []
     scene_results: list[dict[str, Any]] = []
     final_key = f"frameforge/jobs/{job_id}/output/final-video.mp4"
 
     try:
+        s3, bucket, public_base = _r2_client(credentials)
         _update_job(database_url, job_id, "rendering_scenes", {"completedScenes": 0, "totalScenes": len(scenes), "percentage": 0})
 
         for index, scene in enumerate(scenes):
@@ -454,6 +477,7 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
                        WHERE id = %s""",
                     (json.dumps({"completedScenes": len(scenes), "totalScenes": len(scenes), "percentage": 100}), json.dumps(result), job_id),
                 )
+        _notify_workflow(payload, "completed", result=result)
         return result
     except Exception as error:
         try:
@@ -466,6 +490,7 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
                     )
         except Exception:
             pass
+        _notify_workflow(payload, "failed", error=str(error)[:8000])
         raise
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -478,10 +503,11 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
 )
 @modal.asgi_app()
 def api():
-    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi import FastAPI, HTTPException, Request
     from psycopg.rows import dict_row
 
     web = FastAPI(title="FrameForge Modal Renderer", version="1.0.0")
+
 
     @web.get("/health")
     def health():
@@ -512,17 +538,16 @@ def api():
             raise HTTPException(status_code=400, detail="database_url is required as a parameter in the render payload.")
 
         payload["database_url"] = database_url
-        job_databases[job_id] = database_url
 
         try:
             with _db_connection(database_url) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
-                    cur.execute("SELECT status, modal_call_id FROM video_jobs WHERE id = %s FOR UPDATE", (job_id,))
+                    cur.execute("SELECT status, modal_call_id, result FROM video_jobs WHERE id = %s FOR UPDATE", (job_id,))
                     row = cur.fetchone()
                     if not row:
                         raise HTTPException(status_code=404, detail="Video job not found in Neon.")
                     if row["status"] == "completed":
-                        return {"success": True, "jobId": job_id, "status": "completed", "alreadyCompleted": True}
+                        return {"success": True, "jobId": job_id, "status": "completed", "alreadyCompleted": True, "result": row["result"]}
                     if row["modal_call_id"] and row["status"] != "failed":
                         return {"success": True, "jobId": job_id, "status": "running", "callId": row["modal_call_id"]}
                     call = render_job.spawn(payload)
@@ -537,51 +562,5 @@ def api():
         except Exception as error:
             raise HTTPException(status_code=500, detail=f"Could not submit render job: {error}")
 
-    @web.get("/status/{job_id}")
-    def render_status(
-        job_id: str,
-        database_url: str | None = None,
-        x_database_url: str | None = Header(default=None),
-    ):
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", job_id):
-            raise HTTPException(status_code=400, detail="Invalid jobId.")
-
-        effective_db_url = database_url or x_database_url or job_databases.get(job_id)
-        if not effective_db_url:
-            raise HTTPException(
-                status_code=400,
-                detail="database_url parameter is required to query render status.",
-            )
-
-        try:
-            with _db_connection(effective_db_url) as conn:
-                with conn.cursor(row_factory=dict_row) as cur:
-                    cur.execute(
-                        "SELECT id, status, stage, progress, result, error, modal_call_id, updated_at FROM video_jobs WHERE id = %s",
-                        (job_id,),
-                    )
-                    row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Video job not found.")
-
-            if row["status"] in ("completed", "failed"):
-                try:
-                    del job_databases[job_id]
-                except Exception:
-                    pass
-
-            return {
-                "jobId": row["id"],
-                "status": row["status"],
-                "stage": row["stage"],
-                "progress": row["progress"],
-                "result": row["result"],
-                "error": row["error"],
-                "callId": row["modal_call_id"],
-            }
-        except HTTPException:
-            raise
-        except Exception as error:
-            raise HTTPException(status_code=500, detail=f"Could not read render status: {error}")
 
     return web

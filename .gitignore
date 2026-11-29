@@ -8,3 +8,6 @@ data/
 __pycache__/
 *.py[cod]
 .venv/
+
+# Cloudflare local secrets
+cloudflare/.dev.vars\ncloudflare/.wrangler/\n

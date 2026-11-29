@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import {
-  Aperture, KeyRound, Clapperboard, WandSparkles, Film, Code2,
+  Aperture, Clapperboard, WandSparkles, Film, Code2,
   Play, Download, ChevronDown, ChevronUp, LoaderCircle, CheckCircle2,
-  AlertCircle, Clock3, Layers3, Settings2, Eye, EyeOff, RefreshCw
+  AlertCircle, Clock3, Layers3, Settings2, RefreshCw
 } from "lucide-react";
 
 const DEFAULT_SCRIPT = `Artificial intelligence does not need a traditional database to remember information. Instead, some AI systems convert information into numerical representations called vectors.
@@ -19,9 +20,6 @@ The result is a different way of organizing and retrieving knowledge: one where 
 
 export default function Home() {
   const [script, setScript] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [showKey, setShowKey] = useState(false);
-  const [rememberKey, setRememberKey] = useState(false);
   const [settings, setSettings] = useState({
     width: 1080,
     height: 1920,
@@ -38,30 +36,17 @@ export default function Home() {
 
   const wordCount = useMemo(() => script.trim() ? script.trim().split(/\s+/).length : 0, [script]);
 
-  useEffect(() => {
-    const storedKey = localStorage.getItem("frameforge-gemini-key");
-    if (storedKey) {
-      setApiKey(storedKey);
-      setRememberKey(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (rememberKey && apiKey) localStorage.setItem("frameforge-gemini-key", apiKey);
-    else localStorage.removeItem("frameforge-gemini-key");
-  }, [apiKey, rememberKey]);
-
   async function generate() {
     setError("");
     setDownloadUrl("");
     setResult(null);
     setBusy("generate");
-    setProgress("Queueing scene generation on Trigger.dev...");
+    setProgress("Queueing scene generation on Cloudflare Workflows...");
     try {
       const response = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script, apiKey, settings })
+        body: JSON.stringify({ script, settings })
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not queue scene generation.");
@@ -81,7 +66,7 @@ export default function Home() {
         } else if (status.status === "failed") {
           throw new Error(status.error || "Scene generation failed.");
         } else {
-          setProgress(`Trigger.dev: ${String(status.stage).replaceAll("_", " ")}...`);
+          setProgress(`Cloudflare Workflow: ${String(status.stage).replaceAll("_", " ")}...`);
         }
       }
     } catch (err) {
@@ -95,7 +80,7 @@ export default function Home() {
   async function render() {
     setError("");
     setBusy("render");
-    setProgress("Saving the job and starting the durable Trigger.dev workflow...");
+    setProgress("Saving the job and starting the durable Cloudflare Workflow...");
     try {
       const response = await fetch("/api/jobs", {
         method: "POST",
@@ -153,8 +138,12 @@ export default function Home() {
         </div>
         <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-400">
           <span className="h-2 w-2 rounded-full bg-emerald-400" />
-          Cloud rendering on Modal
+          Cloud orchestration · Modal rendering
         </div>
+        <nav className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-1 text-xs">
+          <Link href="/" className="rounded-lg bg-indigo-400/15 px-4 py-2 font-semibold text-indigo-200">Studio</Link>
+          <Link href="/pipeline" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Execution pipeline</Link>
+        </nav>
       </header>
 
       <section className="mb-8 max-w-3xl">
@@ -171,31 +160,6 @@ export default function Home() {
 
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1.12fr)_minmax(360px,.88fr)]">
         <section className="space-y-5">
-          <div className="panel rounded-2xl p-5 md:p-6">
-            <div className="mb-4 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold"><KeyRound size={16} className="text-indigo-300" /> Gemini API key</div>
-              <span className="text-[11px] text-slate-500">Required</span>
-            </div>
-            <div className="relative">
-              <input
-                className="field h-12 px-4 pr-12 mono text-sm"
-                type={showKey ? "text" : "password"}
-                placeholder="Paste your Gemini API key"
-                value={apiKey}
-                onChange={event => setApiKey(event.target.value)}
-                autoComplete="off"
-              />
-              <button onClick={() => setShowKey(!showKey)} className="absolute right-3 top-3 text-slate-500 hover:text-white" aria-label="Toggle API key visibility">
-                {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
-              </button>
-            </div>
-            <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-slate-400">
-              <input type="checkbox" checked={rememberKey} onChange={event => setRememberKey(event.target.checked)} className="accent-indigo-400" />
-              Remember key in this browser
-            </label>
-            <p className="mt-2 text-[11px] leading-5 text-slate-500">The key is sent to your Next.js server and included in the Trigger.dev task payload so the worker can call Gemini. It is not embedded in scene files. If you choose to remember it, it is stored in this browser's local storage.</p>
-          </div>
-
           <div className="panel rounded-2xl p-5 md:p-6">
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold"><Clapperboard size={16} className="text-indigo-300" /> Your script</div>
@@ -243,7 +207,7 @@ export default function Home() {
 
           <button
             onClick={generate}
-            disabled={busy !== "" || !script.trim() || !apiKey.trim()}
+            disabled={busy !== "" || !script.trim()}
             className="btn-primary flex h-14 w-full items-center justify-center gap-2 rounded-xl text-sm"
           >
             {busy === "generate" ? <><LoaderCircle size={18} className="animate-spin" /> Generating scene plan and code...</> : <><WandSparkles size={18} /> Analyse script & generate every scene</>}
@@ -253,7 +217,7 @@ export default function Home() {
         <aside className="space-y-5">
           <div className="panel rounded-2xl p-5 md:p-6">
             <div className="mb-5 flex items-center justify-between">
-              <div className="text-sm font-semibold">Production pipeline</div>
+              <div className="text-sm font-semibold">Production overview</div>
               <span className="rounded-full border border-white/10 px-2.5 py-1 text-[10px] text-slate-500">Kokoro + Whisper audio</span>
             </div>
             <div className="space-y-4">
@@ -326,13 +290,13 @@ export default function Home() {
             <div className="panel flex min-h-[250px] flex-col items-center justify-center rounded-2xl p-8 text-center">
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-indigo-300/15 bg-indigo-400/[0.07] text-indigo-300"><Film size={25}/></div>
               <div className="text-sm font-semibold text-slate-200">Your scenes will appear here</div>
-              <p className="mt-2 max-w-xs text-xs leading-5 text-slate-500">Paste a script, add your Gemini API key, and generate a complete scene-by-scene visual treatment.</p>
+              <p className="mt-2 max-w-xs text-xs leading-5 text-slate-500">Paste a script and generate a complete scene-by-scene visual treatment. Gemini credentials are loaded from the application environment.</p>
             </div>
           )}
 
           <div className="rounded-xl border border-amber-300/15 bg-amber-300/[0.045] p-4">
             <div className="text-xs font-semibold text-amber-200">Local execution notice</div>
-            <p className="mt-1.5 text-[11px] leading-5 text-slate-400">Gemini-generated JavaScript is executed by the local HyperFrames renderer. Only render scripts you generated and trust. Do not expose this development server to the public internet.</p>
+            <p className="mt-1.5 text-[11px] leading-5 text-slate-400">Gemini-generated JavaScript is executed by the HyperFrames renderer on Modal. Only render scripts you generated and trust.</p>
           </div>
         </aside>
       </div>

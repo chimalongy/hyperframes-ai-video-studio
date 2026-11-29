@@ -3,29 +3,40 @@ CREATE TABLE IF NOT EXISTS video_jobs (
   status TEXT NOT NULL DEFAULT 'queued',
   stage TEXT NOT NULL DEFAULT 'queued',
   progress JSONB NOT NULL DEFAULT '{}'::jsonb,
+  pipeline JSONB NOT NULL DEFAULT '{}'::jsonb,
   video_title TEXT,
   script TEXT NOT NULL,
   settings JSONB NOT NULL,
   scenes JSONB NOT NULL,
   result JSONB,
   error TEXT,
-  trigger_run_id TEXT,
+  workflow_id TEXT,
   modal_call_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS video_jobs_created_at_idx ON video_jobs(created_at DESC);
+ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS pipeline JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS workflow_id TEXT;
 ALTER TABLE video_jobs ADD COLUMN IF NOT EXISTS modal_call_id TEXT;
+CREATE INDEX IF NOT EXISTS video_jobs_created_at_idx ON video_jobs(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS scene_generation_jobs (
   id TEXT PRIMARY KEY,
   status TEXT NOT NULL DEFAULT 'queued',
   stage TEXT NOT NULL DEFAULT 'queued',
   result JSONB,
+  script TEXT,
+  pipeline JSONB NOT NULL DEFAULT '{}'::jsonb,
+  pipeline_data JSONB NOT NULL DEFAULT '{}'::jsonb,
   error TEXT,
-  trigger_run_id TEXT,
+  workflow_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE scene_generation_jobs ADD COLUMN IF NOT EXISTS script TEXT;
+ALTER TABLE scene_generation_jobs ADD COLUMN IF NOT EXISTS pipeline JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE scene_generation_jobs ADD COLUMN IF NOT EXISTS pipeline_data JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE scene_generation_jobs ADD COLUMN IF NOT EXISTS workflow_id TEXT;
 CREATE INDEX IF NOT EXISTS scene_generation_jobs_created_at_idx ON scene_generation_jobs(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS video_job_assets (

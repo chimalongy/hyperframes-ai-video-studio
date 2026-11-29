@@ -1,127 +1,98 @@
-# FrameForge AI — Modal rendering edition
+# FrameForge AI — Cloudflare Workflows + Modal
 
-FrameForge generates scene plans and independent HTML/CSS/JavaScript compositions, creates narration with the existing Kokoro Modal service, transcribes narration with the existing Whisper Modal service, and renders all video on a **separate Modal deployment**.
+FrameForge runs its orchestration on Cloudflare Workflows, uses Gemini for scene planning and code generation, Kokoro for narration, Whisper for transcription, Modal for HyperFrames/FFmpeg rendering, Neon for job state, and Cloudflare R2 for media storage. Trigger.dev is not used.
 
-## Architecture
+## Credential model requested for this project
 
-1. Next.js creates scene-generation and video jobs and stores job data in Neon.
-2. Trigger.dev orchestrates Gemini scene generation, Kokoro narration, Whisper transcription and Modal rendering.
-3. The existing Kokoro and Whisper Modal deployments are called through their existing HTTP APIs. Their deployments are not changed.
-4. Trigger.dev calls `MODAL_RENDER_API_URL/render` on the new `frameforge-video-renderer` Modal deployment.
-5. The Modal renderer runs HyperFrames + Chromium and FFmpeg. It uploads each completed scene MP4 directly to Cloudflare R2 and records its URL/key in `video_job_assets`.
-6. Modal assembles the final MP4, uploads it directly to R2, and updates `video_jobs.result` and the `final_video` asset record in Neon.
-7. Trigger.dev polls the Modal `/status/{jobId}` endpoint. The frontend reads the Neon job status and links directly to the final R2 URL.
+All application credentials and service URLs are configured **only in the Next.js application's environment** (`.env.local` locally, or the equivalent application environment settings when hosted). The Next.js server packages these values into the request payload sent to the Cloudflare Worker. The Worker passes the same runtime configuration into Workflow parameters; the Workflow passes the required database and R2 values to Modal as request parameters.
 
-**There is no local or Vercel rendering.** The Next.js app no longer has `/api/render` or `/api/download` routes, no longer imports the HyperFrames renderer, and does not store rendered videos under `./data`. Modal uses temporary container scratch space during a render and deletes it after processing; R2 is the durable storage location.
+- No Cloudflare Worker secrets are required.
+- No Cloudflare custom bearer token is used.
+- No Modal Secrets are required.
+- No Modal custom API token is used.
+- Cloudflare's normal account authentication is still required to deploy the Worker and bind its Workflow.
 
-## Requirements
+**Security trade-off:** the Worker start/status/callback endpoints and Modal render/status endpoints are public and have no custom authentication. Anyone who discovers their URLs may submit jobs, send fake callbacks, or consume resources. Credentials travel in HTTPS request/workflow payloads. Do not publish the URLs or expose them to browser JavaScript. This architecture follows the requested no-secret/no-token design but is less secure than authenticated endpoints.
 
-- Node.js 22+
-- Neon PostgreSQL
-- Trigger.dev project
-- Gemini API key (entered in the app)
-- Cloudflare R2 bucket and bucket-scoped API token with object read/write access
-- Existing Kokoro and Whisper Modal endpoints
-- A Modal workspace for the new rendering deployment
-- Python 3.11+ locally for the Modal CLI
+## Environment variables
 
-## 1. Configure environment
+Copy `.env.example` to `.env.local` and fill in every value. Do not create `cloudflare/.dev.vars`, Worker secrets, or Modal Secrets.
 
-Copy `.env.example` to `.env.local` and fill in your actual values. Never commit `.env.local`.
+```env
+DATABASE_URL=postgresql://...
+CLOUDFLARE_WORKFLOWS_URL=https://YOUR-WORKER.workers.dev
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-2.5-flash
+KOKORO_API_URL=https://...
+KOKORO_VOICE=af_heart
+KOKORO_SPEED=1
+WHISPER_API_URL=https://...
+WHISPER_LANGUAGE=en
+R2_ACCOUNT_ID=...
+R2_ACCESS_KEY_ID=...
+R2_SECRET_ACCESS_KEY=...
+R2_BUCKET=hyperframes-ai-video-studio
+R2_PUBLIC_URL=https://...
+MODAL_RENDER_API_URL=https://...modal.run
+```
 
-The application and Trigger.dev project need:
+When hosted, these variables must be added to the Next.js application's hosting environment as well. They are not configured in Cloudflare or Modal dashboards.
 
-- `DATABASE_URL`
-- `TRIGGER_SECRET_KEY`
-- `TRIGGER_PROJECT_REF`
-- `KOKORO_API_URL`
-- `WHISPER_API_URL`
-- `KOKORO_VOICE`
-- `KOKORO_SPEED`
-- `WHISPER_LANGUAGE`
-- `R2_ACCOUNT_ID`
-- `R2_ACCESS_KEY_ID`
-- `R2_SECRET_ACCESS_KEY`
-- `R2_BUCKET`
-- `R2_PUBLIC_URL`
-- `MODAL_RENDER_API_URL`
-- `MODAL_RENDER_API_TOKEN` (optional)
+## Database setup
 
-`APP_BASE_URL` remains in the example for compatibility with local app configuration, but the video renderer no longer calls the Next.js host.
+Run `db/schema.sql` against the Neon database before starting the application. The schema extends the existing job/asset tables for Workflow IDs and pipeline progress; it does not introduce a separate queue database.
 
-## 2. Initialize Neon
+## Deploy Cloudflare Workflows
 
-Run the updated `db/schema.sql` in the Neon SQL Editor against the same database used by the application and Trigger.dev. It creates the job and asset tables and adds `modal_call_id` to existing `video_jobs` tables if necessary.
-
-The Modal renderer uses the same `DATABASE_URL` to update rendering progress and asset records directly.
-
-## 3. Deploy the new Modal renderer
-
-Follow [`modal/README.md`](modal/README.md). In short:
+Cloudflare requires the normal developer account login to deploy and create the Workflow binding. This is deployment authentication, not a runtime application secret. No Worker environment variables or secrets are needed.
 
 ```bash
-python -m pip install --upgrade modal
+cd cloudflare
+npx wrangler login
+cd ..
+npm install
+npm run cloudflare:deploy
+```
+
+Copy the deployed Worker URL into `CLOUDFLARE_WORKFLOWS_URL` in the Next.js application environment. The Worker requires only its `FRAMEFORGE_WORKFLOW` binding from `wrangler.toml`; all application configuration arrives in the request payload.
+
+## Deploy Modal renderer
+
+Install and log in to the Modal CLI for deployment, then deploy the renderer. No `modal secret create` command is used.
+
+```bash
+pip install modal
 modal setup
 modal deploy modal/renderer.py
 ```
 
-Copy the base URL printed by Modal into `MODAL_RENDER_API_URL` in `.env.local` and the Trigger.dev environment. Do not append `/render` to the URL. No Modal Secret or API token is required; `DATABASE_URL` and R2 credentials are sent per-job from Trigger.dev.
+Copy the deployed renderer base URL into `MODAL_RENDER_API_URL` in the Next.js application environment.
 
-## 4. Install and run Next.js
+## Run the application
 
 ```bash
 npm install
 npm run dev
 ```
 
-For Vercel, configure the same application environment variables in the Vercel project. Vercel serves the frontend and application API routes only; it does not render video.
+The Studio submits jobs to `/api/generate` and `/api/jobs`. The Pipeline page at `/pipeline` displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
 
-## 5. Configure and deploy Trigger.dev
+## Runtime flow
 
-Configure the required variables in the Trigger.dev project's environment, including `MODAL_RENDER_API_URL` and `MODAL_RENDER_API_TOKEN`.
+1. Next.js creates the Neon job record.
+2. Next.js sends the job and application environment configuration to the public Cloudflare Worker endpoint.
+3. The Worker creates a durable Workflow instance using its `FRAMEFORGE_WORKFLOW` binding.
+4. The Workflow calls Gemini, Kokoro and Whisper using the supplied parameters.
+5. The Workflow submits scene data, Neon connection details and R2 credentials to the public Modal renderer endpoint.
+6. Modal renders each scene, uploads scene/final MP4s to R2, updates Neon and posts a completion callback to the Worker.
+7. The Workflow records completion and the dashboard reads job/pipeline state from Neon.
 
-Then run:
+## Security and operational warnings
 
-```bash
-npm run trigger:dev
-```
+This intentionally omits custom endpoint authentication as requested. Public endpoints can be abused if their URLs are discovered. The `DATABASE_URL`, Gemini key and R2 credentials are passed through HTTPS payloads and Workflow parameters. They must never be logged, returned to browsers, or committed to source control. Restrict access to the Next.js application itself, keep `.env.local` private, monitor Modal usage and R2 operations, and rotate credentials if they are exposed.
 
-Or deploy:
+The Cloudflare Worker has no app secrets or config vars; only the Workflow binding is configured in `wrangler.toml`. Modal has no Secrets attached to its API function. Modal CLI account login is only for deployment.
 
-```bash
-npm run trigger:deploy
-```
+## Validation
 
-## R2 layout
-
-Each video job uses deterministic object keys:
-
-```text
-frameforge/jobs/{jobId}/
-├── scenes/
-│   ├── 001-scene-01.mp4
-│   ├── 002-scene-02.mp4
-│   └── ...
-└── output/
-    └── final-video.mp4
-```
-
-Audio files generated by Kokoro remain in their existing R2 locations. The database stores each audio URL, transcript/word timing metadata, each rendered scene URL/key, and the final video URL/key.
-
-## Modal API
-
-- `GET /health` — public health check.
-- `POST /render` — render submission receiving `database_url`, `settings`, `scenes`, and `r2_credentials`. Returns a Modal call ID.
-- `GET /status/{jobId}` — render status, progress and result from Neon using the job's database URL.
-
-## Retry and temporary-file behaviour
-
-- Modal uses deterministic scene object keys. If a retry finds a rendered scene already in R2, it downloads that scene to temporary Modal scratch storage and reuses it instead of rendering it again.
-- Matching Neon asset rows are updated on retries rather than inserting a new row every time.
-- A Modal worker uses temporary `/tmp` files for HyperFrames, FFmpeg and concat inputs. It removes the temporary job directory in a `finally` block.
-- The initial Modal worker configuration is 4 CPUs, 16 GB RAM, a 1-hour timeout and at most 2 concurrent containers. Adjust after measuring real render performance and Modal costs.
-- The current generated JavaScript is executed by Chromium. Only submit scene code produced by the trusted generation workflow and keep the Modal API token private.
-
-## Validation status
-
-The project package lock was updated and the JavaScript/Python source can be syntax-checked locally. A full production build, Modal deployment, live Neon/R2 calls and end-to-end video render require your credentials and were not executed while packaging this project.
+Run `npm run build` after installing dependencies. Deploy Cloudflare and Modal, then test a short script end-to-end before longer jobs. Live account integration cannot be verified from this source archive alone.
