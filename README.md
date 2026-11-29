@@ -54,6 +54,8 @@ npm run cloudflare:deploy
 
 Copy the deployed Worker URL into `CLOUDFLARE_WORKFLOWS_URL` in the Next.js application environment. The Worker requires only its `FRAMEFORGE_WORKFLOW` binding from `wrangler.toml`; all application configuration arrives in the request payload.
 
+Deploying the Next.js application does not update the Cloudflare Worker. After changing `cloudflare/worker.js` or switching providers, run `npm run cloudflare:deploy` separately and confirm `CLOUDFLARE_WORKFLOWS_URL` points to that deployed Worker. Existing failed Workflow instances keep their old error; retry the job or submit a new one after deployment.
+
 ## Deploy Modal renderer
 
 Install and log in to the Modal CLI for deployment, then deploy the renderer. No `modal secret create` command is used.
