@@ -1,10 +1,10 @@
 # FrameForge AI — Cloudflare Workflows + Modal
 
-FrameForge runs its orchestration on Cloudflare Workflows, uses Gemini for scene planning and code generation, Kokoro for narration, Whisper for transcription, Modal for HyperFrames/FFmpeg rendering, Neon for job state, and Cloudflare R2 for media storage. Trigger.dev is not used.
+FrameForge runs its orchestration on Cloudflare Workflows, uses Groq for scene planning and code generation, Kokoro for narration, Whisper for transcription, Modal for HyperFrames/FFmpeg rendering, Neon for job state, and Cloudflare R2 for media storage. Trigger.dev is not used.
 
 ## Credential model requested for this project
 
-All application credentials and service URLs are configured **only in the Next.js application's environment** (`.env.local` locally, or the equivalent application environment settings when hosted). The Next.js server packages these values into the request payload sent to the Cloudflare Worker. The Worker passes the same runtime configuration into Workflow parameters; the Workflow passes the required database and R2 values to Modal as request parameters.
+Service credentials and URLs are configured in the Next.js application's environment, except for the Groq API key and model, which are stored in the Neon `app_settings` table and edited from `/settings`. When generation starts, the Next.js server reads the Groq settings from Neon and sends them in the Cloudflare Workflow request payload because scene generation runs in that Workflow. The Workflow passes the required database and R2 values to Modal as request parameters.
 
 - No Cloudflare Worker secrets are required.
 - No Cloudflare custom bearer token is used.
@@ -12,17 +12,15 @@ All application credentials and service URLs are configured **only in the Next.j
 - No Modal custom API token is used.
 - Cloudflare's normal account authentication is still required to deploy the Worker and bind its Workflow.
 
-**Security trade-off:** the Worker start/status/callback endpoints and Modal render/status endpoints are public and have no custom authentication. Anyone who discovers their URLs may submit jobs, send fake callbacks, or consume resources. Credentials travel in HTTPS request/workflow payloads. Do not publish the URLs or expose them to browser JavaScript. This architecture follows the requested no-secret/no-token design but is less secure than authenticated endpoints.
+**Security trade-off:** the Worker start/status/callback endpoints, Modal render/status endpoints, and application Settings page/API are public and have no custom authentication. Anyone who can reach the application can replace the saved Groq settings; anyone who discovers the Worker or Modal URLs may submit jobs, send fake callbacks, or consume resources. The Groq key is never returned by the Settings API, but it is sent from Next.js to the Workflow over HTTPS when a generation starts. Do not publish service URLs or expose credentials to browser JavaScript. Add authentication before making this application publicly accessible.
 
 ## Environment variables
 
-Copy `.env.example` to `.env.local` and fill in every value. Do not create `cloudflare/.dev.vars`, Worker secrets, or Modal Secrets.
+Copy `.env.example` to `.env.local` and fill in the service values. Configure the Groq API key and model in the application's **Settings** tab after database setup. Do not create `cloudflare/.dev.vars`, Worker secrets, or Modal Secrets.
 
 ```env
 DATABASE_URL=postgresql://...
 CLOUDFLARE_WORKFLOWS_URL=https://YOUR-WORKER.workers.dev
-GEMINI_API_KEY=...
-GEMINI_MODEL=gemini-2.5-flash
 KOKORO_API_URL=https://...
 KOKORO_VOICE=af_heart
 KOKORO_SPEED=1
@@ -40,7 +38,7 @@ When hosted, these variables must be added to the Next.js application's hosting 
 
 ## Database setup
 
-Run `db/schema.sql` against the Neon database before starting the application. The schema extends the existing job/asset tables for Workflow IDs and pipeline progress; it does not introduce a separate queue database.
+Run `db/schema.sql` against the Neon database before starting the application. The schema extends the existing job/asset tables for Workflow IDs and pipeline progress and creates the `app_settings` table used by the Settings page; it does not introduce a separate queue database.
 
 ## Deploy Cloudflare Workflows
 
@@ -80,16 +78,16 @@ The Studio submits jobs to `/api/generate` and `/api/jobs`. The Pipeline page at
 ## Runtime flow
 
 1. Next.js creates the Neon job record.
-2. Next.js sends the job and application environment configuration to the public Cloudflare Worker endpoint.
+2. Next.js reads the Groq key and model from Neon, then sends them with the job and application configuration to the public Cloudflare Worker endpoint.
 3. The Worker creates a durable Workflow instance using its `FRAMEFORGE_WORKFLOW` binding.
-4. The Workflow calls Gemini, Kokoro and Whisper using the supplied parameters.
+4. The Workflow calls Groq, Kokoro and Whisper using the supplied parameters.
 5. The Workflow submits scene data, Neon connection details and R2 credentials to the public Modal renderer endpoint.
 6. Modal renders each scene, uploads scene/final MP4s to R2, updates Neon and posts a completion callback to the Worker.
 7. The Workflow records completion and the dashboard reads job/pipeline state from Neon.
 
 ## Security and operational warnings
 
-This intentionally omits custom endpoint authentication as requested. Public endpoints can be abused if their URLs are discovered. The `DATABASE_URL`, Gemini key and R2 credentials are passed through HTTPS payloads and Workflow parameters. They must never be logged, returned to browsers, or committed to source control. Restrict access to the Next.js application itself, keep `.env.local` private, monitor Modal usage and R2 operations, and rotate credentials if they are exposed.
+This intentionally omits custom endpoint authentication as requested. Public endpoints can be abused if their URLs are discovered. The `DATABASE_URL` and R2 credentials are passed through HTTPS payloads and Workflow parameters; the Groq key is read from Neon and passed to the Workflow for generation. These credentials must never be logged or returned to browsers. Restrict access to the Next.js application itself, keep `.env.local` private, monitor Modal usage and R2 operations, and rotate credentials if they are exposed.
 
 The Cloudflare Worker has no app secrets or config vars; only the Workflow binding is configured in `wrangler.toml`. Modal has no Secrets attached to its API function. Modal CLI account login is only for deployment.
 

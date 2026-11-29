@@ -1,6 +1,6 @@
 # FrameForge Modal renderer
 
-This renderer has **no Modal Secrets and no custom authentication token**. The `/render` and `/status` endpoints are public. The Next.js application passes all required values from its own `.env.local` through the Cloudflare Workflow and into Modal as request parameters.
+This renderer has **no Modal Secrets and no custom authentication token**. The `/render` and `/status` endpoints are public. The Next.js application passes rendering configuration from its environment through the Cloudflare Workflow and into Modal as request parameters. Groq credentials are stored in Neon and are not sent to Modal.
 
 ## Deploy
 

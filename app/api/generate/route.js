@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
+import { getGroqSettings } from "@/lib/groq-settings";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -12,7 +13,7 @@ export async function POST(request) {
     const body = await request.json();
     const script = typeof body.script === "string" ? body.script : "";
     if (script.trim().length < 80) return NextResponse.json({ error:"Paste a script with at least 80 characters." }, { status:400 });
-    if (!process.env.GEMINI_API_KEY) return NextResponse.json({ error:"GEMINI_API_KEY is missing from the application environment." }, { status:400 });
+    if (!(await getGroqSettings()).apiKey) return NextResponse.json({ error:"GROQ_API_KEY is not configured. Save it in the Settings page." }, { status:400 });
     const settings = {
       width:Number(body.settings?.width) === 1920 ? 1920 : 1080,
       height:Number(body.settings?.height) === 1080 ? 1080 : 1920,

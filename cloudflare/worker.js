@@ -29,21 +29,20 @@ async function jsonRequest(url, options = {}) {
   if (!res.ok) throw new Error(`${url} returned ${res.status}: ${data.detail || data.error || raw.slice(0, 500)}`);
   return data;
 }
-async function geminiJson(apiKey, prompt, schema, model) {
-  const modelName = model || "gemini-2.5-flash";
+async function groqJson(apiKey, prompt, schema, model) {
+  const modelName = model || "llama-3.3-70b-versatile";
   let result;
   try {
     result = await jsonRequest(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      "https://api.groq.com/openai/v1/chat/completions",
       {
         method: "POST",
+        headers: { authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            responseSchema: schema,
-            temperature: 0.7
-          }
+          model: modelName,
+          messages: [{ role: "user", content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}` }],
+          response_format: { type: "json_object" },
+          temperature: 0.7
         })
       }
     );
@@ -53,12 +52,12 @@ async function geminiJson(apiKey, prompt, schema, model) {
       .replaceAll(encodeURIComponent(apiKey), "[redacted]");
     throw new Error(safeMessage);
   }
-  const text = result.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("") || "";
+  const text = result.choices?.[0]?.message?.content || "";
   try { return JSON.parse(text); }
   catch {
     const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
     try { return JSON.parse(cleaned); }
-    catch { throw new Error("Gemini returned invalid JSON."); }
+    catch { throw new Error("Groq returned invalid JSON."); }
   }
 }
 async function markStep(env, kind, id, key, state, extra = {}) {
@@ -84,20 +83,20 @@ async function stepRun(step, env, kind, id, key, label, fn) {
 }
 
 const planSchema = {
-  type: "OBJECT",
+  type: "object",
   properties: {
-    videoTitle: { type: "STRING" },
-    creativeDirection: { type: "STRING" },
-    scenes: { type: "ARRAY", items: { type: "OBJECT", properties: {
-      id: { type: "STRING" }, title: { type: "STRING" }, narration: { type: "STRING" },
-      visualDescription: { type: "STRING" }, animationPlan: { type: "STRING" },
-      duration: { type: "NUMBER" }, transitionOut: { type: "STRING" }
+    videoTitle: { type: "string" },
+    creativeDirection: { type: "string" },
+    scenes: { type: "array", items: { type: "object", properties: {
+      id: { type: "string" }, title: { type: "string" }, narration: { type: "string" },
+      visualDescription: { type: "string" }, animationPlan: { type: "string" },
+      duration: { type: "number" }, transitionOut: { type: "string" }
     }, required: ["id","title","narration","visualDescription","animationPlan","duration","transitionOut"] } }
   },
   required: ["videoTitle","creativeDirection","scenes"]
 };
-const codeSchema = { type: "OBJECT", properties: {
-  html: { type: "STRING" }, css: { type: "STRING" }, javascript: { type: "STRING" }, designNotes: { type: "STRING" }
+const codeSchema = { type: "object", properties: {
+  html: { type: "string" }, css: { type: "string" }, javascript: { type: "string" }, designNotes: { type: "string" }
 }, required: ["html","css","javascript","designNotes"] };
 
 async function saveAsset(sql, { jobId, sceneId, assetType, url = null, storageKey = null, metadata = {} }) {
@@ -175,7 +174,7 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const childKey = `scene_code_${p.scene.id}`;
       try {
         await stepRun(step, env, "scene", id, childKey, `Generate code: ${p.scene.title}`, async () => {
-          const apiKey = required(env.GEMINI_API_KEY, "GEMINI_API_KEY");
+          const apiKey = required(env.GROQ_API_KEY, "GROQ_API_KEY");
           const prompt = buildSceneCodePrompt({
             scene: p.scene,
             settings: p.settings,
@@ -184,11 +183,11 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           });
           let code;
           for (let attempt = 0; attempt < 2; attempt++) {
-            code = await geminiJson(apiKey, attempt ? `${prompt}\nReturn complete non-empty html, css and javascript fields.` : prompt, codeSchema, env.GEMINI_MODEL);
+            code = await groqJson(apiKey, attempt ? `${prompt}\nReturn complete non-empty html, css and javascript fields.` : prompt, codeSchema, env.GROQ_MODEL);
             if (["html","css","javascript"].every(key => typeof code[key] === "string" && code[key].trim())) break;
           }
           if (!code || !["html","css","javascript"].every(key => typeof code[key] === "string" && code[key].trim())) {
-            throw new Error(`Gemini returned incomplete code for ${p.scene.title}.`);
+            throw new Error(`Groq returned incomplete code for ${p.scene.title}.`);
           }
           const codeJson = JSON.stringify({ [p.scene.id]: code });
           await sql`UPDATE scene_generation_jobs
@@ -239,16 +238,16 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         const rows = await sql`SELECT id,script,result,pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
         if (!rows.length) throw new Error(`Scene generation job ${id} not found.`);
         const job = rows[0];
-        const apiKey = required(env.GEMINI_API_KEY, "GEMINI_API_KEY");
+        const apiKey = required(env.GROQ_API_KEY, "GROQ_API_KEY");
         const settings = p.settings || job.pipeline_data?.settings || {};
         let plan = job.pipeline_data?.plan || null;
 
         if (shouldRun("script_analysis")) {
           currentStage = "script_analysis";
-          plan = await stepRun(step, env, kind, id, "script_analysis", "Gemini script analysis", async () => {
-            const generated = await geminiJson(apiKey, buildScenePlanPrompt(job.script, settings), planSchema, env.GEMINI_MODEL);
+          plan = await stepRun(step, env, kind, id, "script_analysis", "Groq script analysis", async () => {
+            const generated = await groqJson(apiKey, buildScenePlanPrompt(job.script, settings), planSchema, env.GROQ_MODEL);
             if (!Array.isArray(generated.scenes) || !generated.scenes.length || generated.scenes.length > 40) {
-              throw new Error("Gemini must return between 1 and 40 scenes.");
+              throw new Error("Groq must return between 1 and 40 scenes.");
             }
             generated.scenes = generated.scenes.map((scene, i) => ({
               ...scene, id:`scene-${String(i + 1).padStart(2,"0")}`,

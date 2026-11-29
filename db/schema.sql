@@ -50,3 +50,10 @@ CREATE TABLE IF NOT EXISTS video_job_assets (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS video_job_assets_job_idx ON video_job_assets(job_id);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  groq_api_key TEXT NOT NULL DEFAULT '',
+  groq_model TEXT NOT NULL DEFAULT 'llama-3.3-70b-versatile',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

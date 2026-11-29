@@ -143,6 +143,7 @@ export default function Home() {
         <nav className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-1 text-xs">
           <Link href="/" className="rounded-lg bg-indigo-400/15 px-4 py-2 font-semibold text-indigo-200">Studio</Link>
           <Link href="/pipeline" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Execution pipeline</Link>
+          <Link href="/settings" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Settings</Link>
         </nav>
       </header>
 
@@ -154,7 +155,7 @@ export default function Home() {
           Turn a script into a <span className="text-indigo-300">moving visual story.</span>
         </h1>
         <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-400 md:text-base">
-          Gemini plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg on Modal render and assemble the final video.
+          Groq plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg on Modal render and assemble the final video.
         </p>
       </section>
 
@@ -221,8 +222,8 @@ export default function Home() {
               <span className="rounded-full border border-white/10 px-2.5 py-1 text-[10px] text-slate-500">Kokoro + Whisper audio</span>
             </div>
             <div className="space-y-4">
-              <PipelineStep icon={<Layers3 size={17}/>} title="1. Script analysis" description="Gemini identifies narrative beats and creates the scene breakdown." active={busy === "generate"} done={!!result} />
-              <PipelineStep icon={<Code2 size={17}/>} title="2. Scene code generation" description="Gemini writes original HTML, CSS, SVG and GSAP code for every scene." active={busy === "generate"} done={!!result} />
+              <PipelineStep icon={<Layers3 size={17}/>} title="1. Script analysis" description="Groq identifies narrative beats and creates the scene breakdown." active={busy === "generate"} done={!!result} />
+              <PipelineStep icon={<Code2 size={17}/>} title="2. Scene code generation" description="Groq writes original HTML, CSS, SVG and GSAP code for every scene." active={busy === "generate"} done={!!result} />
               <PipelineStep icon={<Film size={17}/>} title="3. Render individual scenes" description="Modal renders each scene and uploads its MP4 directly to Cloudflare R2." active={busy === "render"} done={!!downloadUrl} />
               <PipelineStep icon={<Clapperboard size={17}/>} title="4. Merge final video" description="Modal assembles the final MP4 and uploads it directly to Cloudflare R2." active={busy === "render" && progress.includes("assembling")} done={!!downloadUrl} />
             </div>
@@ -290,20 +291,20 @@ export default function Home() {
             <div className="panel flex min-h-[250px] flex-col items-center justify-center rounded-2xl p-8 text-center">
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-indigo-300/15 bg-indigo-400/[0.07] text-indigo-300"><Film size={25}/></div>
               <div className="text-sm font-semibold text-slate-200">Your scenes will appear here</div>
-              <p className="mt-2 max-w-xs text-xs leading-5 text-slate-500">Paste a script and generate a complete scene-by-scene visual treatment. Gemini credentials are loaded from the application environment.</p>
+              <p className="mt-2 max-w-xs text-xs leading-5 text-slate-500">Paste a script and generate a complete scene-by-scene visual treatment. Groq credentials are loaded from the application environment.</p>
             </div>
           )}
 
           <div className="rounded-xl border border-amber-300/15 bg-amber-300/[0.045] p-4">
             <div className="text-xs font-semibold text-amber-200">Local execution notice</div>
-            <p className="mt-1.5 text-[11px] leading-5 text-slate-400">Gemini-generated JavaScript is executed by the HyperFrames renderer on Modal. Only render scripts you generated and trust.</p>
+            <p className="mt-1.5 text-[11px] leading-5 text-slate-400">AI-generated JavaScript is executed by the HyperFrames renderer on Modal. Only render scripts you generated and trust.</p>
           </div>
         </aside>
       </div>
 
       <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-5 text-[11px] text-slate-600">
         <span>FrameForge AI · Code-first video generation</span>
-        <span>Next.js 16 · Gemini · HyperFrames · FFmpeg</span>
+        <span>Next.js 16 · Groq · HyperFrames · FFmpeg</span>
       </footer>
     </main>
   );

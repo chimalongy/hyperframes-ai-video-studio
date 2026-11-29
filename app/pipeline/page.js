@@ -5,8 +5,8 @@ import Link from "next/link";
 import { Activity, CheckCircle2, Circle, Film, GitBranch, LoaderCircle, Play, RefreshCw, RotateCcw, XCircle } from "lucide-react";
 
 const SCENE_STEPS = [
-  ["script_analysis","Script analysis","Gemini plans the narrative and scene breakdown."],
-  ["scene_code","Scene code generation","Gemini writes HTML, CSS and JavaScript for each scene."]
+  ["script_analysis","Script analysis","Groq plans the narrative and scene breakdown."],
+  ["scene_code","Scene code generation","Groq writes HTML, CSS and JavaScript for each scene."]
 ];
 const VIDEO_STEPS = [
   ["kokoro_audio","Narration generation","Kokoro generates the narration audio for each scene."],
@@ -81,6 +81,7 @@ export default function PipelinePage() {
       <nav className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] p-1 text-xs">
         <Link href="/" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Studio</Link>
         <Link href="/pipeline" className="rounded-lg bg-indigo-400/15 px-4 py-2 font-semibold text-indigo-200">Pipeline</Link>
+        <Link href="/settings" className="rounded-lg px-4 py-2 text-slate-400 hover:bg-white/[0.06]">Settings</Link>
       </nav>
     </header>
 
