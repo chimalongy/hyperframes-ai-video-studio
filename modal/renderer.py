@@ -66,7 +66,7 @@ image = (
         "apt-get install -y nodejs",
         "npm install --global hyperframes@0.9.102 gsap@3.14.2",
         "mkdir -p /opt/gsap",
-        "node -e \"const fs = require('fs'); const p = require.resolve('gsap/dist/gsap.min.js'); fs.copyFileSync(p, '/opt/gsap/gsap.min.js'); console.log('Bundled GSAP to /opt/gsap/gsap.min.js');\"",
+        "cp \"$(npm root -g)/gsap/dist/gsap.min.js\" /opt/gsap/gsap.min.js || cp \"$(npm root -g)/hyperframes/dist/vendor/npm/gsap@3.14.2/dist/gsap.min.js\" /opt/gsap/gsap.min.js",
         "hyperframes telemetry disable",
         "hyperframes browser ensure",
         "node --version",
@@ -324,13 +324,20 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
                 # Copy bundled local GSAP file into the scene composition directory
                 # so HyperFrames' static server and Chromium resolve it without external CDN calls.
-                local_gsap = Path("/opt/gsap/gsap.min.js")
-                if local_gsap.exists():
-                    shutil.copyfile(local_gsap, scene_dir / "gsap.min.js")
-                else:
-                    fallback_vendor = Path("/usr/local/lib/node_modules/hyperframes/dist/vendor/npm/gsap@3.14.2/dist/gsap.min.js")
-                    if fallback_vendor.exists():
-                        shutil.copyfile(fallback_vendor, scene_dir / "gsap.min.js")
+                gsap_copied = False
+                for candidate in (
+                    Path("/opt/gsap/gsap.min.js"),
+                    Path("/usr/lib/node_modules/gsap/dist/gsap.min.js"),
+                    Path("/usr/local/lib/node_modules/gsap/dist/gsap.min.js"),
+                    Path("/usr/lib/node_modules/hyperframes/dist/vendor/npm/gsap@3.14.2/dist/gsap.min.js"),
+                    Path("/usr/local/lib/node_modules/hyperframes/dist/vendor/npm/gsap@3.14.2/dist/gsap.min.js"),
+                ):
+                    if candidate.exists():
+                        shutil.copyfile(candidate, scene_dir / "gsap.min.js")
+                        gsap_copied = True
+                        break
+                if not gsap_copied:
+                    raise RuntimeError("Could not find bundled gsap.min.js to include in scene composition.")
 
                 render_scene = dict(scene)
                 render_scene["duration"] = duration
