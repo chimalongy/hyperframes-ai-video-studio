@@ -61,7 +61,7 @@ function FlowNode({ index, title, description, status, onOpen, onRetry, retrying
             </button>
           )}
         </div>
-        {error && <p className="mt-3 rounded-lg border border-red-300/15 bg-red-400/[.05] p-2 text-xs leading-5 text-red-200">{error}</p>}
+        {error && <div className="mt-3 rounded-lg border border-red-300/15 bg-red-400/[.05] p-2 text-xs leading-5 text-red-200"><ErrorDetails error={error} /></div>}
         {children}
       </section>
     </div>
@@ -113,6 +113,18 @@ function SceneCard({
 
 function JsonOutput({ value }) {
   return <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-4 font-mono text-[11px] leading-5 text-slate-300">{pretty(value)}</pre>;
+}
+
+function ErrorDetails({ error }) {
+  if (!error) return null;
+  const message = String(error);
+  const lostProviderDetail = message.includes("[object Object]");
+  return (
+    <div className="space-y-2">
+      <p className="whitespace-pre-wrap break-words">{message}</p>
+      {lostProviderDetail && <p className="text-[11px] text-amber-200">This run saved only the provider error object placeholder, so the detailed message cannot be recovered. Retry this stage to capture the full error.</p>}
+    </div>
+  );
 }
 
 export default function PipelinePage() {
@@ -244,8 +256,12 @@ export default function PipelinePage() {
     const plan = job?.kind === "scene"
       ? job.result || job.pipeline_data?.plan
       : { videoTitle: job?.title, settings: job?.settings, scenes };
-    showModal("Scene plan", plan
-      ? <div className="space-y-4">
+    const planError = pipeline.script_analysis?.error || (job?.stage === "script_analysis" && job.status === "failed" ? job.error : null);
+    showModal("Scene plan", (
+      <div className="space-y-4">
+        {planError && <div className="rounded-xl border border-red-300/15 bg-red-400/[.05] p-3 text-xs leading-5 text-red-200"><h3 className="mb-1 font-semibold">Scene planning failed</h3><ErrorDetails error={planError} /></div>}
+        {plan
+          ? <div className="space-y-4">
           <div className="rounded-xl border border-white/[.08] bg-black/20 p-4">
             <h3 className="font-semibold text-slate-100">{plan.videoTitle || job?.title || "Untitled video"}</h3>
             {plan.creativeDirection && <p className="mt-2 text-xs leading-5 text-slate-400">{plan.creativeDirection}</p>}
@@ -262,8 +278,10 @@ export default function PipelinePage() {
               {scene.transitionOut && <p className="mt-2 text-xs text-slate-500">Transition out: {scene.transitionOut}</p>}
             </article>
           ))}
-        </div>
-      : <p className="text-sm text-slate-500">Scene plan has not been generated yet.</p>);
+            </div>
+          : <p className="text-sm text-slate-500">Scene plan has not been generated yet.</p>}
+      </div>
+    ));
   }
 
   function showScenePlan(scene, index) {
@@ -337,7 +355,7 @@ export default function PipelinePage() {
             {stage.completedAt && <span>Completed: {time(stage.completedAt)}</span>}
             {stage.sceneCount != null && <span>Scenes: {stage.sceneCount}</span>}
           </div>
-          {stage.error && <p className="rounded-xl border border-red-300/15 bg-red-400/[.05] p-3 text-xs text-red-200">{stage.error}</p>}
+          {stage.error && <div className="rounded-xl border border-red-300/15 bg-red-400/[.05] p-3 text-xs text-red-200"><ErrorDetails error={stage.error} /></div>}
           {key === "modal_render" && job?.progress && <JsonOutput value={job.progress} />}
           {!stage.error && <JsonOutput value={stage} />}
         </div>
@@ -601,7 +619,7 @@ export default function PipelinePage() {
                   )}
                 </section>
               </div>
-              {job.error && <div className="mt-6 rounded-xl border border-red-300/20 bg-red-400/[.06] p-3 text-xs leading-5 text-red-200"><strong>Execution error:</strong> {job.error}</div>}
+              {job.error && <div className="mt-6 rounded-xl border border-red-300/20 bg-red-400/[.06] p-3 text-xs leading-5 text-red-200"><strong>Execution error:</strong><div className="mt-1"><ErrorDetails error={job.error} /></div></div>}
               <div className="mt-6 border-t border-white/[.07] pt-4 text-[10px] text-slate-600">Workflow ID: {job.workflow_id || "Pending assignment"} · Refreshes automatically</div>
             </>
           ) : null}

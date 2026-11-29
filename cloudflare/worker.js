@@ -18,6 +18,20 @@ function required(value, name) {
   if (!value) throw new Error(`${name} is not configured.`);
   return value;
 }
+function responseErrorMessage(data, raw) {
+  for (const value of [data?.detail, data?.error, data?.message]) {
+    if (typeof value === "string" && value.trim()) return value.trim().slice(0, 1200);
+    if (value && typeof value === "object") {
+      const message = value.message || value.error?.message || value.detail?.message;
+      if (typeof message === "string" && message.trim()) {
+        const code = typeof value.code === "string" ? ` (${value.code})` : "";
+        return `${message.trim()}${code}`.slice(0, 1200);
+      }
+      return JSON.stringify(value).slice(0, 1200);
+    }
+  }
+  return raw.slice(0, 1200);
+}
 async function jsonRequest(url, options = {}) {
   const res = await fetch(url, {
     ...options,
@@ -26,7 +40,7 @@ async function jsonRequest(url, options = {}) {
   const raw = await res.text();
   let data;
   try { data = JSON.parse(raw); } catch { data = { error: raw.slice(0, 1200) }; }
-  if (!res.ok) throw new Error(`${url} returned ${res.status}: ${data.detail || data.error || raw.slice(0, 500)}`);
+  if (!res.ok) throw new Error(`${url} returned ${res.status}: ${responseErrorMessage(data, raw)}`);
   return data;
 }
 async function groqJson(apiKey, prompt, schema, model) {
