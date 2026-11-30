@@ -77,7 +77,7 @@ npm run dev
 
 The Studio submits jobs to `/api/generate` and `/api/jobs`. The Pipeline page at `/pipeline` displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
 
-At the Studio's scene-planning controls, **Copy system prompt** copies the complete Groq JSON request (prompt, schema, model, and generation parameters; no API key). **Paste scene plans** accepts that response as JSON and saves it as a completed scene-planning job without calling Groq.
+In the Execution pipeline's **Prepared scene plan** step, **Copy system prompt** copies the complete Groq JSON request (prompt, schema, model, and generation parameters; no API key). **Paste scene plans** accepts the plan JSON; saving it clears stale media and restarts production from narration with the revised scenes.
 
 ## Runtime flow
 

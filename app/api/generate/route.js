@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
 import { getGroqSettings } from "@/lib/groq-settings";
+import { normalizeScenePlan } from "@/lib/scene-plan";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -17,39 +18,6 @@ function normalizeSettings(input = {}) {
   };
 }
 
-function normalizeManualPlan(input, settings) {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new Error("Scene plan must be a JSON object.");
-  }
-  if (!Array.isArray(input.scenes) || input.scenes.length < 1 || input.scenes.length > 40) {
-    throw new Error("Scene plan must contain between 1 and 40 scenes.");
-  }
-
-  const requiredText = ["title", "narration", "visualDescription", "animationPlan", "transitionOut"];
-  const scenes = input.scenes.map((scene, index) => {
-    if (!scene || typeof scene !== "object" || Array.isArray(scene)
-      || requiredText.some(field => typeof scene[field] !== "string" || !scene[field].trim())
-      || typeof scene.duration !== "number" || !Number.isFinite(scene.duration)) {
-      throw new Error(`Scene ${index + 1} must include title, narration, visualDescription, animationPlan, duration, and transitionOut.`);
-    }
-    return {
-      ...scene,
-      id: `scene-${String(index + 1).padStart(2, "0")}`,
-      duration: Math.min(20, Math.max(3, Number(scene.duration) || settings.sceneSeconds || 7))
-    };
-  });
-
-  if (typeof input.videoTitle !== "string" || !input.videoTitle.trim()
-    || typeof input.creativeDirection !== "string") {
-    throw new Error("Scene plan must include videoTitle and creativeDirection strings.");
-  }
-  return {
-    videoTitle: input.videoTitle.trim(),
-    creativeDirection: input.creativeDirection.trim(),
-    scenes
-  };
-}
-
 export async function POST(request) {
   let jobId;
   try {
@@ -61,7 +29,7 @@ export async function POST(request) {
     if (body.plan !== undefined) {
       let plan;
       try {
-        plan = normalizeManualPlan(body.plan, settings);
+        plan = normalizeScenePlan(body.plan, settings);
       } catch (error) {
         return NextResponse.json({ error: error.message }, { status:400 });
       }

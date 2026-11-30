@@ -141,6 +141,58 @@ function JsonOutput({ value }) {
   return <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-4 font-mono text-[11px] leading-5 text-slate-300">{pretty(value)}</pre>;
 }
 
+function PasteScenePlanForm({ onSave }) {
+  const [json, setJson] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+
+  async function submit(event) {
+    event.preventDefault();
+    setFormError("");
+    let plan;
+    try {
+      plan = JSON.parse(json);
+    } catch {
+      setFormError("Enter valid JSON before saving.");
+      return;
+    }
+    if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+      setFormError("Paste a JSON object containing videoTitle, creativeDirection, and scenes.");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onSave(plan);
+    } catch (error) {
+      setFormError(error.message || "Could not save the scene plan.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <p className="text-xs leading-5 text-slate-500">Paste the complete scene-plan JSON object. Saving it replaces this job's prior scene list and media, then automatically restarts narration and downstream stages.</p>
+      <textarea
+        value={json}
+        onChange={event => setJson(event.target.value)}
+        rows={16}
+        spellCheck="false"
+        placeholder={'{\n  "videoTitle": "A short title",\n  "creativeDirection": "Overall visual concept",\n  "scenes": [\n    {\n      "title": "Scene title",\n      "narration": "Exact script excerpt",\n      "visualDescription": "What appears on screen",\n      "animationPlan": "How the scene changes",\n      "duration": 7,\n      "transitionOut": "How the scene concludes"\n    }\n  ]\n}'}
+        className="w-full resize-y rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs leading-5 text-slate-200 outline-none focus:border-indigo-300/40"
+      />
+      {formError && <p role="alert" className="rounded-lg border border-red-300/15 bg-red-400/[.05] p-3 text-xs leading-5 text-red-200">{formError}</p>}
+      <div className="flex justify-end">
+        <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-indigo-400/15 px-4 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-400/20 disabled:cursor-not-allowed disabled:opacity-40">
+          {saving && <LoaderCircle size={14} className="animate-spin" />}
+          {saving ? "Saving and restarting..." : "Save plan & regenerate audio"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, onSave }) {
   const sceneId = initialSceneId || scenes[0]?.id || "";
   const [json, setJson] = useState(() => {
@@ -256,6 +308,7 @@ export default function PipelinePage() {
   const [retrying, setRetrying] = useState("");
   const [cancellingRender, setCancellingRender] = useState(false);
   const [copyingRequestSceneId, setCopyingRequestSceneId] = useState("");
+  const [copyingPlanPrompt, setCopyingPlanPrompt] = useState(false);
   const [startingProduction, setStartingProduction] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -392,6 +445,49 @@ export default function PipelinePage() {
     }
   }
 
+  async function copyScenePlanPrompt() {
+    if (!job || job.kind !== "video") return;
+    setCopyingPlanPrompt(true);
+    setNotice("");
+    setError("");
+    try {
+      const response = await fetch("/api/generate/prompt", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ script: job.script, settings: job.settings || {} })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not build the scene-planning request.");
+      await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
+      setNotice("Scene-planning request body copied. It includes the prompt and JSON schema, but not the API key.");
+    } catch (error) {
+      setError(error.message || "Could not copy the scene-planning request.");
+    } finally {
+      setCopyingPlanPrompt(false);
+    }
+  }
+
+  async function saveManualScenePlan(plan) {
+    if (!job || job.kind !== "video") throw new Error("Select a video job first.");
+    const response = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/scene-plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ plan })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not save the updated scene plan.");
+    setNotice(`Updated the plan for ${data.scenes} scenes. Existing assets were cleared and narration is regenerating.`);
+    setModal(null);
+    await refresh();
+    setDetailRefresh(value => value + 1);
+  }
+
+  function showPasteScenePlan() {
+    showModal("Paste updated scene plan JSON", (
+      <PasteScenePlanForm onSave={saveManualScenePlan} />
+    ));
+  }
+
   async function saveManualSceneCode(payload) {
     if (!job) throw new Error("Select a video job first.");
     const base = job.kind === "video" ? `/api/jobs/${encodeURIComponent(job.id)}/scene-code` : `/api/generate/${encodeURIComponent(job.id)}/scene-code`;
@@ -430,7 +526,12 @@ export default function PipelinePage() {
   function showPlan() {
     const plan = job?.kind === "scene"
       ? job.result || job.pipeline_data?.plan
-      : { videoTitle: job?.title, settings: job?.settings, scenes };
+      : {
+          videoTitle: job?.title,
+          creativeDirection: job?.settings?.creativeDirection,
+          settings: job?.settings,
+          scenes
+        };
     const planError = pipeline.script_analysis?.error || (job?.stage === "script_analysis" && job.status === "failed" ? job.error : null);
     showModal("Scene plan", (
       <div className="space-y-4">
@@ -748,7 +849,27 @@ export default function PipelinePage() {
                   error={job.kind === "scene" ? pipeline.script_analysis?.error : null}
                   onRetry={job.kind === "scene" && canRetry("script_analysis", planStatus) ? () => retry("script_analysis") : null}
                   retrying={retrying === "script_analysis"}
-                />
+                >
+                  {job.kind === "video" && (
+                    <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-4">
+                      <ActionButton
+                        onClick={copyScenePlanPrompt}
+                        disabled={copyingPlanPrompt}
+                        icon={copyingPlanPrompt ? <LoaderCircle size={13} className="animate-spin" /> : <Copy size={13} />}
+                      >
+                        {copyingPlanPrompt ? "Copying..." : "Copy system prompt"}
+                      </ActionButton>
+                      <ActionButton
+                        onClick={showPasteScenePlan}
+                        disabled={["running", "queued", "cancel_requested"].includes(job.status)}
+                        icon={<ClipboardPaste size={13} />}
+                      >
+                        Paste scene plans
+                      </ActionButton>
+                      <p className="basis-full text-[10px] leading-5 text-slate-500">Saving a revised plan replaces the existing audio, transcripts, code, and render assets, then restarts production from narration.</p>
+                    </div>
+                  )}
+                </FlowNode>
 
                 {job.kind === "scene" ? (
                   <>
