@@ -78,7 +78,8 @@ function ActionButton({ onClick, icon, children, disabled = false }) {
 
 function SceneCard({
   scene, index, sceneCodeStatus, audioStatus, transcriptStatus, renderStatus, operationErrors,
-  isVideo, onPlan, onCode, onAudio, onTranscript, onRender, onRetryCode, codeRetrying
+  isVideo, onPlan, onCode, onAudio, onTranscript, onRender, onRetryCode, codeRetrying,
+  onCopyCodePrompt, onPasteCode, copyingPrompt, copyDisabled
 }) {
   return (
     <article className="rounded-xl border border-white/[.08] bg-black/20 p-4">
@@ -101,6 +102,12 @@ function SceneCard({
       <div className="flex flex-wrap gap-2">
         <ActionButton onClick={onPlan} icon={<FileText size={13} />}>Scene plan</ActionButton>
         <ActionButton onClick={onCode} icon={<Code2 size={13} />}>Code</ActionButton>
+        {onCopyCodePrompt && <ActionButton
+          onClick={onCopyCodePrompt}
+          disabled={copyDisabled}
+          icon={copyingPrompt ? <LoaderCircle size={13} className="animate-spin" /> : <Copy size={13} />}
+        >{copyingPrompt ? "Copying..." : "Copy prompt"}</ActionButton>}
+        {onPasteCode && <ActionButton onClick={onPasteCode} icon={<ClipboardPaste size={13} />}>Paste code</ActionButton>}
         {onRetryCode && <ActionButton
           onClick={onRetryCode}
           disabled={sceneCodeStatus === "running" || codeRetrying}
@@ -120,9 +127,17 @@ function JsonOutput({ value }) {
   return <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-4 font-mono text-[11px] leading-5 text-slate-300">{pretty(value)}</pre>;
 }
 
-function PasteSceneCodeForm({ scenes, initialSceneId, onSave }) {
-  const [sceneId, setSceneId] = useState(initialSceneId || scenes[0]?.id || "");
-  const [json, setJson] = useState("");
+function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, onSave }) {
+  const sceneId = initialSceneId || scenes[0]?.id || "";
+  const [json, setJson] = useState(() => {
+    if (!bulk) {
+      return JSON.stringify({ html: "", css: "", javascript: "", designNotes: "" }, null, 2);
+    }
+    return JSON.stringify(Object.fromEntries(scenes.map(scene => [
+      scene.id,
+      { html: "", css: "", javascript: "", designNotes: "" }
+    ])), null, 2);
+  });
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
 
@@ -137,16 +152,40 @@ function PasteSceneCodeForm({ scenes, initialSceneId, onSave }) {
       return;
     }
 
+    if (!code || typeof code !== "object" || Array.isArray(code)) {
+      setFormError("Paste a JSON object.");
+      return;
+    }
+
     const fields = ["html", "css", "javascript", "designNotes"];
-    if (!code || typeof code !== "object" || Array.isArray(code)
-      || fields.some(field => typeof code[field] !== "string" || !code[field].trim())) {
+    if (bulk) {
+      const expectedIds = scenes.map(scene => scene.id);
+      const missingIds = expectedIds.filter(id => !Object.hasOwn(code, id));
+      const unknownIds = Object.keys(code).filter(id => !expectedIds.includes(id));
+      if (missingIds.length || unknownIds.length) {
+        setFormError([
+          missingIds.length ? `Missing scenes: ${missingIds.join(", ")}.` : "",
+          unknownIds.length ? `Unknown scenes: ${unknownIds.join(", ")}.` : ""
+        ].filter(Boolean).join(" "));
+        return;
+      }
+      const invalidScene = expectedIds.find(id => {
+        const output = code[id];
+        return !output || typeof output !== "object" || Array.isArray(output)
+          || fields.some(field => typeof output[field] !== "string" || !output[field].trim());
+      });
+      if (invalidScene) {
+        setFormError(`Code for ${invalidScene} must include non-empty html, css, javascript, and designNotes strings.`);
+        return;
+      }
+    } else if (fields.some(field => typeof code[field] !== "string" || !code[field].trim())) {
       setFormError("JSON must include non-empty html, css, javascript, and designNotes strings.");
       return;
     }
 
     setSaving(true);
     try {
-      await onSave(sceneId, code);
+      await onSave(bulk ? { codes: code } : { sceneId, code });
     } catch (error) {
       setFormError(error.message);
     } finally {
@@ -156,13 +195,12 @@ function PasteSceneCodeForm({ scenes, initialSceneId, onSave }) {
 
   return (
     <form onSubmit={submit} className="space-y-4">
-      <label className="block space-y-2 text-xs text-slate-400">
-        <span>Scene</span>
-        <select value={sceneId} onChange={event => setSceneId(event.target.value)} className="w-full rounded-lg border border-white/10 bg-[#090d17] px-3 py-2 text-sm text-slate-200">
-          {scenes.map(scene => <option key={scene.id} value={scene.id}>{scene.title || scene.id} ({scene.id})</option>)}
-        </select>
-      </label>
-      <p className="text-xs leading-5 text-slate-500">Paste one JSON object with non-empty html, css, javascript, and designNotes fields. Saving this output does not call Groq.</p>
+      <p className="text-xs leading-5 text-slate-500">
+        {bulk
+          ? "Paste one JSON object keyed by every planned scene ID. Each value must contain non-empty html, css, javascript, and designNotes strings."
+          : "Paste one JSON object with non-empty html, css, javascript, and designNotes fields."}
+        {" "}Saving this output does not call Groq.
+      </p>
       <textarea
         value={json}
         onChange={event => setJson(event.target.value)}
@@ -173,7 +211,7 @@ function PasteSceneCodeForm({ scenes, initialSceneId, onSave }) {
       />
       {formError && <p role="alert" className="rounded-lg border border-red-300/15 bg-red-400/[.05] p-3 text-xs leading-5 text-red-200">{formError}</p>}
       <div className="flex justify-end">
-        <button type="submit" disabled={!sceneId || saving} className="inline-flex items-center gap-2 rounded-lg bg-indigo-400/15 px-4 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-400/20 disabled:cursor-not-allowed disabled:opacity-40">
+        <button type="submit" disabled={(!bulk && !sceneId) || saving} className="inline-flex items-center gap-2 rounded-lg bg-indigo-400/15 px-4 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-400/20 disabled:cursor-not-allowed disabled:opacity-40">
           {saving && <LoaderCircle size={14} className="animate-spin" />}
           {saving ? "Saving..." : "Save scene code"}
         </button>
@@ -202,7 +240,6 @@ export default function PipelinePage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [retrying, setRetrying] = useState("");
-  const [sceneToolSceneId, setSceneToolSceneId] = useState("");
   const [copyingRequestSceneId, setCopyingRequestSceneId] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -220,9 +257,6 @@ export default function PipelinePage() {
     }
     return Array.isArray(job.scenes) ? job.scenes : [];
   }, [job]);
-  const selectedCodeSceneId = scenes.some(scene => scene.id === sceneToolSceneId)
-    ? sceneToolSceneId
-    : scenes[0]?.id || "";
   const assetByScene = useMemo(() => new Map(assets.map(asset => [`${asset.scene_id || ""}:${asset.asset_type}`, asset])), [assets]);
 
   const refresh = useCallback(async () => {
@@ -318,17 +352,21 @@ export default function PipelinePage() {
     setModal({ title, content });
   }
 
-  async function copyGroqRequest(sceneId) {
-    if (!job || !sceneId) return;
-    setCopyingRequestSceneId(sceneId);
+  async function copyGroqRequest(sceneId = null) {
+    if (!job) return;
+    const requestKey = sceneId || "all";
+    setCopyingRequestSceneId(requestKey);
     setNotice("");
     setError("");
     try {
-      const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code?sceneId=${encodeURIComponent(sceneId)}`, { cache: "no-store" });
+      const query = sceneId ? `?sceneId=${encodeURIComponent(sceneId)}` : "";
+      const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code${query}`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not build the Groq request.");
       await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
-      setNotice(`Groq request body copied for ${sceneId}. The API key is not included.`);
+      setNotice(sceneId
+        ? `Groq request body copied for ${sceneId}. The API key is not included.`
+        : "All-scenes Groq request body copied. The API key is not included.");
     } catch (error) {
       setError(error.message || "Could not copy the Groq request.");
     } finally {
@@ -336,26 +374,29 @@ export default function PipelinePage() {
     }
   }
 
-  async function saveManualSceneCode(sceneId, code) {
+  async function saveManualSceneCode(payload) {
     if (!job) throw new Error("Select a scene generation job first.");
     const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sceneId, code })
+      body: JSON.stringify(payload)
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not save scene code.");
-    setNotice(`Manually saved code for ${sceneId}.`);
+    setNotice(payload.codes
+      ? `Manually saved code for ${Object.keys(payload.codes).length} scenes.`
+      : `Manually saved code for ${payload.sceneId}.`);
     setModal(null);
     await refresh();
     setDetailRefresh(value => value + 1);
   }
 
-  function showPasteSceneCode() {
-    showModal("Paste scene code JSON", (
+  function showPasteSceneCode(sceneId = null) {
+    showModal(sceneId ? "Paste scene code JSON" : "Paste all-scenes code JSON", (
       <PasteSceneCodeForm
         scenes={scenes}
-        initialSceneId={selectedCodeSceneId}
+        initialSceneId={sceneId}
+        bulk={!sceneId}
         onSave={saveManualSceneCode}
       />
     ));
@@ -629,34 +670,23 @@ export default function PipelinePage() {
                       retrying={retrying === "scene_code"}
                     >
                       {scenes.length > 0 && (
-                        <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-white/[.07] pt-4">
-                          <label className="min-w-[220px] flex-1 space-y-1.5 text-[10px] text-slate-500">
-                            <span>Scene for prompt or manual output</span>
-                            <select
-                              value={selectedCodeSceneId}
-                              onChange={event => setSceneToolSceneId(event.target.value)}
-                              className="w-full rounded-lg border border-white/10 bg-[#090d17] px-3 py-2 text-xs text-slate-200"
-                            >
-                              {scenes.map(scene => <option key={scene.id} value={scene.id}>{scene.title || scene.id} ({scene.id})</option>)}
-                            </select>
-                          </label>
+                        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-4">
                           <ActionButton
-                            onClick={() => copyGroqRequest(selectedCodeSceneId)}
-                            disabled={!selectedCodeSceneId || !!copyingRequestSceneId}
-                            icon={copyingRequestSceneId === selectedCodeSceneId
+                            onClick={() => copyGroqRequest()}
+                            disabled={!!copyingRequestSceneId}
+                            icon={copyingRequestSceneId === "all"
                               ? <LoaderCircle size={13} className="animate-spin" />
                               : <Copy size={13} />}
                           >
-                            {copyingRequestSceneId === selectedCodeSceneId ? "Copying..." : "Copy Groq request"}
+                            {copyingRequestSceneId === "all" ? "Copying..." : "Copy all-scenes prompt"}
                           </ActionButton>
                           <ActionButton
-                            onClick={showPasteSceneCode}
-                            disabled={!selectedCodeSceneId}
+                            onClick={() => showPasteSceneCode()}
                             icon={<ClipboardPaste size={13} />}
                           >
-                            Paste JSON
+                            Paste all-scenes JSON
                           </ActionButton>
-                          <p className="basis-full text-[10px] leading-5 text-slate-500">The copied request includes the scene prompt, schema, model, and generation parameters, but never the API key.</p>
+                          <p className="basis-full text-[10px] leading-5 text-slate-500">The prompt covers all {scenes.length} scenes. Paste one JSON object keyed by scene ID. The copied request includes model and generation parameters, but never the API key.</p>
                         </div>
                       )}
                     </FlowNode>
@@ -757,6 +787,10 @@ export default function PipelinePage() {
                             isVideo={job.kind === "video"}
                             onPlan={() => showScenePlan(scene, index)}
                             onCode={() => showCode(scene)}
+                            onCopyCodePrompt={job.kind === "scene" ? () => copyGroqRequest(scene.id) : null}
+                            onPasteCode={job.kind === "scene" ? () => showPasteSceneCode(scene.id) : null}
+                            copyingPrompt={copyingRequestSceneId === scene.id}
+                            copyDisabled={!!copyingRequestSceneId}
                             onRetryCode={job.kind === "scene" ? () => retry("scene_code", scene.id) : null}
                             codeRetrying={retrying === `scene_code:${scene.id}`}
                             onAudio={() => showAudio(scene, audio)}

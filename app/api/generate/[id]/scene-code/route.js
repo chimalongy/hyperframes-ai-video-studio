@@ -1,5 +1,11 @@
 import { NextResponse } from "next/server";
-import { buildGroqJsonRequest, buildSceneCodePrompt, sceneCodeSchema } from "@/cloudflare/prompts.js";
+import {
+  buildAllSceneCodePrompt,
+  buildGroqJsonRequest,
+  buildSceneCodeBatchSchema,
+  buildSceneCodePrompt,
+  sceneCodeSchema
+} from "@/cloudflare/prompts.js";
 import { db } from "@/lib/db";
 import { getGroqSettings } from "@/lib/groq-settings";
 
@@ -15,27 +21,36 @@ export async function GET(request, { params }) {
   try {
     const { id } = await params;
     const sceneId = new URL(request.url).searchParams.get("sceneId");
-    if (!sceneId) return NextResponse.json({ error: "Scene ID is required." }, { status: 400 });
 
     const rows = await db()`SELECT id,result,pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
     if (!rows.length) return NextResponse.json({ error: "Scene generation job not found." }, { status: 404 });
 
     const job = rows[0];
     const scenes = getScenes(job);
-    const sceneIndex = scenes.findIndex(scene => scene.id === sceneId);
-    if (sceneIndex < 0) return NextResponse.json({ error: "Scene not found in this generation job." }, { status: 404 });
+    if (!scenes.length) return NextResponse.json({ error: "The scene plan is not available yet." }, { status: 409 });
 
     const requestSettings = await getGroqSettings();
     const settings = job.pipeline_data?.settings || job.result?.settings || {};
     const plan = job.pipeline_data?.plan || job.result || {};
-    const prompt = buildSceneCodePrompt({
-      scene: scenes[sceneIndex],
-      settings,
-      creativeDirection: plan.creativeDirection || "",
-      previousSceneTitles: scenes.slice(0, sceneIndex).map(scene => scene.title)
-    });
+    let prompt;
+    let schema;
+    if (sceneId) {
+      const sceneIndex = scenes.findIndex(scene => scene.id === sceneId);
+      if (sceneIndex < 0) return NextResponse.json({ error: "Scene not found in this generation job." }, { status: 404 });
+      prompt = buildSceneCodePrompt({
+        scene: scenes[sceneIndex],
+        settings,
+        creativeDirection: plan.creativeDirection || "",
+        previousSceneTitles: scenes.slice(0, sceneIndex).map(scene => scene.title)
+      });
+      schema = sceneCodeSchema;
+    } else {
+      prompt = buildAllSceneCodePrompt({ scenes, settings, creativeDirection: plan.creativeDirection || "" });
+      schema = buildSceneCodeBatchSchema(scenes);
+    }
+
     return NextResponse.json({
-      request: buildGroqJsonRequest(prompt, sceneCodeSchema, requestSettings.model)
+      request: buildGroqJsonRequest(prompt, schema, requestSettings.model)
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Could not build scene-code request:", error);
@@ -53,63 +68,87 @@ export async function POST(request, { params }) {
       return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
     }
 
-    const { sceneId, code } = body || {};
-    if (typeof sceneId !== "string" || !sceneId.trim()) {
-      return NextResponse.json({ error: "Scene ID is required." }, { status: 400 });
-    }
-    if (!code || typeof code !== "object" || Array.isArray(code)) {
-      return NextResponse.json({ error: "Scene code must be a JSON object." }, { status: 400 });
-    }
-
+    const { sceneId, code, codes } = body || {};
     const fields = ["html", "css", "javascript", "designNotes"];
-    if (fields.some(field => typeof code[field] !== "string" || !code[field].trim())) {
-      return NextResponse.json({
-        error: "Scene code must include non-empty html, css, javascript, and designNotes strings."
-      }, { status: 400 });
-    }
-
     const rows = await db()`SELECT id,status,stage,pipeline,result,pipeline_data
       FROM scene_generation_jobs WHERE id=${id}`;
     if (!rows.length) return NextResponse.json({ error: "Scene generation job not found." }, { status: 404 });
 
     const job = rows[0];
     const scenes = getScenes(job);
-    const sceneIndex = scenes.findIndex(scene => scene.id === sceneId);
-    if (sceneIndex < 0) return NextResponse.json({ error: "Scene not found in this generation job." }, { status: 404 });
+    if (!scenes.length) return NextResponse.json({ error: "The scene plan is not available yet." }, { status: 409 });
 
-    const pipelineKey = `scene_code_${sceneId}`;
+    let codesToSave;
+    if (codes !== undefined) {
+      if (!codes || typeof codes !== "object" || Array.isArray(codes)) {
+        return NextResponse.json({ error: "All-scene code must be a JSON object keyed by scene ID." }, { status: 400 });
+      }
+      const expectedIds = scenes.map(scene => scene.id);
+      const missingIds = expectedIds.filter(id => !Object.hasOwn(codes, id));
+      const unexpectedIds = Object.keys(codes).filter(id => !expectedIds.includes(id));
+      if (missingIds.length || unexpectedIds.length) {
+        const details = [
+          missingIds.length ? `Missing scenes: ${missingIds.join(", ")}.` : "",
+          unexpectedIds.length ? `Unknown scenes: ${unexpectedIds.join(", ")}.` : ""
+        ].filter(Boolean).join(" ");
+        return NextResponse.json({ error: `Provide code for every planned scene. ${details}` }, { status: 400 });
+      }
+      codesToSave = codes;
+    } else {
+      if (typeof sceneId !== "string" || !sceneId.trim()) {
+        return NextResponse.json({ error: "Scene ID is required." }, { status: 400 });
+      }
+      if (!scenes.some(scene => scene.id === sceneId)) {
+        return NextResponse.json({ error: "Scene not found in this generation job." }, { status: 404 });
+      }
+      codesToSave = { [sceneId]: code };
+    }
+
+    const savedCodes = {};
+    for (const [idForScene, sceneCode] of Object.entries(codesToSave)) {
+      if (!sceneCode || typeof sceneCode !== "object" || Array.isArray(sceneCode)
+        || fields.some(field => typeof sceneCode[field] !== "string" || !sceneCode[field].trim())) {
+        return NextResponse.json({
+          error: `Code for ${idForScene} must include non-empty html, css, javascript, and designNotes strings.`
+        }, { status: 400 });
+      }
+      savedCodes[idForScene] = Object.fromEntries(fields.map(field => [field, sceneCode[field]]));
+    }
+
     const sceneCodeRunning = job.status === "running"
       && (job.stage === "scene_code"
         || job.stage?.startsWith("scene_code_")
         || Object.entries(job.pipeline || {}).some(([key, step]) => key.startsWith("scene_code_") && step?.status === "running"));
-    if (sceneCodeRunning
-      || job.pipeline?.[pipelineKey]?.status === "running") {
+    const selectedSceneRunning = Object.keys(savedCodes).some(idForScene => job.pipeline?.[`scene_code_${idForScene}`]?.status === "running");
+    if (sceneCodeRunning || selectedSceneRunning) {
       return NextResponse.json({ error: "Scene code generation is in progress. Try saving again when it finishes." }, { status: 409 });
     }
 
-    const savedCode = Object.fromEntries(fields.map(field => [field, code[field]]));
     const pipelineData = job.pipeline_data || {};
     const codeMap = { ...(pipelineData.sceneCode || {}) };
     for (const scene of scenes) {
       if (scene.code && !codeMap[scene.id]) codeMap[scene.id] = scene.code;
     }
-    codeMap[sceneId] = savedCode;
+    Object.assign(codeMap, savedCodes);
     const updatedScenes = scenes.map(scene => {
-      const sceneCode = scene.id === sceneId ? savedCode : codeMap[scene.id] || scene.code;
+      const sceneCode = codeMap[scene.id] || scene.code;
       return sceneCode ? { ...scene, code: sceneCode } : scene;
     });
     const allCodeSaved = scenes.every(scene => codeMap[scene.id]);
     const now = new Date().toISOString();
     const nextPipeline = {
-      ...(job.pipeline || {}),
-      [pipelineKey]: {
+      ...(job.pipeline || {})
+    };
+    for (const idForScene of Object.keys(savedCodes)) {
+      const scene = scenes.find(item => item.id === idForScene);
+      nextPipeline[`scene_code_${idForScene}`] = {
         status: "completed",
-        label: `Generate code: ${scenes[sceneIndex].title || sceneId}`,
+        label: `Generate code: ${scene?.title || idForScene}`,
         updatedAt: now,
         completedAt: now,
         manual: true
-      }
-    };
+      };
+    }
 
     if (allCodeSaved) {
       nextPipeline.scene_code = {
@@ -145,7 +184,11 @@ export async function POST(request, { params }) {
       updated_at=NOW()
       WHERE id=${id}`;
 
-    return NextResponse.json({ saved: true, sceneId, allCodeSaved });
+    return NextResponse.json({
+      saved: true,
+      sceneIds: Object.keys(savedCodes),
+      allCodeSaved
+    });
   } catch (error) {
     console.error("Could not save manual scene code:", error);
     return NextResponse.json({ error: error.message || "Could not save manual scene code." }, { status: 500 });

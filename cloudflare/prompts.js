@@ -9,6 +9,14 @@ export const sceneCodeSchema = {
   required: ["html", "css", "javascript", "designNotes"]
 };
 
+export function buildSceneCodeBatchSchema(scenes) {
+  return {
+    type: "object",
+    properties: Object.fromEntries(scenes.map(scene => [scene.id, sceneCodeSchema])),
+    required: scenes.map(scene => scene.id)
+  };
+}
+
 export function buildGroqJsonRequest(prompt, schema, model) {
   return {
     model: model || "llama-3.3-70b-versatile",
@@ -113,5 +121,34 @@ TECHNICAL CONTRACT — FOLLOW EXACTLY:
 14. Return one compact JSON object with no markdown fences. Inside string values, encode line breaks as \\n, embedded quotes as \\" and backslashes as \\\\. Never put raw line breaks or unescaped control characters inside a JSON string.
 
 The scene should look like a polished, premium technology documentary motion graphic, not a web dashboard.
+`;
+}
+
+export function buildAllSceneCodePrompt({ scenes, settings, creativeDirection }) {
+  const scenePrompts = scenes.map((scene, index) => `
+SCENE ${scene.id} (${index + 1} of ${scenes.length})
+${buildSceneCodePrompt({
+  scene,
+  settings,
+  creativeDirection,
+  previousSceneTitles: scenes.slice(0, index).map(item => item.title)
+})}
+`).join("\n");
+
+  return `
+You are an expert creative developer writing original motion-graphics scenes for HyperFrames.
+Generate complete implementations for ALL ${scenes.length} scenes below in a single response.
+
+OUTPUT FORMAT:
+- Return exactly one valid JSON object, with no markdown fences or text outside the JSON.
+- Include exactly one top-level property for each scene ID: ${scenes.map(scene => scene.id).join(", ")}.
+- The value for each scene ID must be an object with non-empty string fields: html, css, javascript, and designNotes.
+- Do not omit, rename, or add scene IDs.
+- Escape line breaks as \\n, embedded quotes as \\" and backslashes as \\\\ inside JSON strings. Never include raw line breaks or unescaped control characters inside a JSON string.
+
+GLOBAL ART DIRECTION:
+${creativeDirection || "Follow the visual direction and style specified for each scene."}
+
+${scenePrompts}
 `;
 }
