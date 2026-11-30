@@ -1,6 +1,6 @@
 # FrameForge AI — Cloudflare Workflows + Modal
 
-FrameForge runs its orchestration on Cloudflare Workflows, uses Groq for scene planning and code generation, Kokoro for narration, Whisper for transcription, Modal for HyperFrames/FFmpeg rendering, Neon for job state, and Cloudflare R2 for media storage. Trigger.dev is not used.
+FrameForge runs its orchestration on Cloudflare Workflows, uses Groq for scene planning and timed code generation, Kokoro for narration, Whisper for transcription, Modal for HyperFrames/FFmpeg rendering, Neon for job state, and Cloudflare R2 for media storage. Trigger.dev is not used.
 
 ## Credential model requested for this project
 
@@ -77,15 +77,18 @@ npm run dev
 
 The Studio submits jobs to `/api/generate` and `/api/jobs`. The Pipeline page at `/pipeline` displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
 
+At the Studio's scene-planning controls, **Copy system prompt** copies the complete Groq JSON request (prompt, schema, model, and generation parameters; no API key). **Paste scene plans** accepts that response as JSON and saves it as a completed scene-planning job without calling Groq.
+
 ## Runtime flow
 
 1. Next.js creates the Neon job record.
 2. Next.js reads the Groq key and model from Neon, then sends them with the job and application configuration to the public Cloudflare Worker endpoint.
 3. The Worker creates a durable Workflow instance using its `FRAMEFORGE_WORKFLOW` binding.
-4. The Workflow calls Groq, Kokoro and Whisper using the supplied parameters.
-5. The Workflow submits scene data, Neon connection details and R2 credentials to the public Modal renderer endpoint.
-6. Modal renders each scene, uploads scene/final MP4s to R2, updates Neon and posts a completion callback to the Worker.
-7. The Workflow records completion and the dashboard reads job/pipeline state from Neon.
+4. The Workflow calls Groq to plan scenes, then generates narration with Kokoro and word/phrase timings with Whisper.
+5. After transcription, the Workflow calls Groq to generate scene code using measured audio durations and structured timing data.
+6. The Workflow submits scene data, Neon connection details and R2 credentials to the public Modal renderer endpoint.
+7. Modal renders each scene, uploads scene/final MP4s to R2, updates Neon and posts a completion callback to the Worker.
+8. The Workflow records completion and the dashboard reads job/pipeline state from Neon.
 
 ## Security and operational warnings
 

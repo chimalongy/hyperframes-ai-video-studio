@@ -26,6 +26,31 @@ export function buildGroqJsonRequest(prompt, schema, model) {
   };
 }
 
+export const scenePlanSchema = {
+  type: "object",
+  properties: {
+    videoTitle: { type: "string" },
+    creativeDirection: { type: "string" },
+    scenes: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          title: { type: "string" },
+          narration: { type: "string" },
+          visualDescription: { type: "string" },
+          animationPlan: { type: "string" },
+          duration: { type: "number" },
+          transitionOut: { type: "string" }
+        },
+        required: ["id", "title", "narration", "visualDescription", "animationPlan", "duration", "transitionOut"]
+      }
+    }
+  },
+  required: ["videoTitle", "creativeDirection", "scenes"]
+};
+
 export function buildScenePlanPrompt(script, settings) {
   return `
 You are a senior motion-graphics director and visual storyteller.
@@ -72,7 +97,38 @@ Return:
 `;
 }
 
-export function buildSceneCodePrompt({ scene, settings, creativeDirection, previousSceneTitles }) {
+export function buildSceneCodePrompt({ scene, settings, creativeDirection, previousSceneTitles, timing }) {
+  const audioDuration = Number(timing?.audioDuration) || Number(scene.duration) || 0;
+  const sceneDuration = Number(scene.duration) || audioDuration;
+  const timedScene = {
+    id: scene.id,
+    title: scene.title,
+    narration: scene.narration,
+    visualDescription: scene.visualDescription,
+    animationPlan: scene.animationPlan,
+    plannedDuration: Number(scene.plannedDuration ?? scene.duration) || null,
+    duration: sceneDuration,
+    transitionOut: scene.transitionOut
+  };
+  const transcript = timing ? {
+    text: timing.transcript?.text || "",
+    segments: Array.isArray(timing.transcript?.segments)
+      ? timing.transcript.segments
+        .filter(segment => segment && typeof segment === "object"
+          && Number.isFinite(Number(segment.start)) && Number.isFinite(Number(segment.end)))
+        .map(segment => ({ start: Number(segment.start), end: Number(segment.end), text: String(segment.text || "").trim() }))
+      : [],
+    words: Array.isArray(timing.transcript?.words)
+      ? timing.transcript.words
+        .filter(word => word && typeof word === "object"
+          && Number.isFinite(Number(word.start)) && Number.isFinite(Number(word.end)))
+        .map(word => ({
+          start: Number(word.start),
+          end: Number(word.end),
+          word: String(word.word || word.text || "").trim()
+        }))
+      : []
+  } : null;
   return `
 You are an expert creative developer writing a complete, original motion-graphics scene for HyperFrames.
 Generate the visual implementation for ONE scene. The code must be written specifically for this scene's concept; do not use a generic reusable template.
@@ -81,7 +137,15 @@ GLOBAL ART DIRECTION:
 ${creativeDirection}
 
 SCENE:
-${JSON.stringify(scene, null, 2)}
+${JSON.stringify(timedScene, null, 2)}
+
+${transcript ? `ACTUAL NARRATION TIMING:
+- Audio duration: ${audioDuration} seconds.
+- Full scene duration: ${sceneDuration} seconds.
+- The script excerpt above is the source of truth for spoken wording. Whisper text below is only a timing reference; do not copy recognition errors.
+- Use phrase and word timings to pace relevant visual reveals and optional short captions. Do not force a caption for every word. If the scene outlasts the audio, complete the visual ending during the remaining time.
+- Timed transcript:
+${JSON.stringify(transcript, null, 2)}` : ""}
 
 PREVIOUS SCENES (avoid repeating their visual composition):
 ${previousSceneTitles.join(" | ") || "None"}
@@ -89,7 +153,7 @@ ${previousSceneTitles.join(" | ") || "None"}
 OUTPUT SETTINGS:
 - Canvas: ${settings.width}x${settings.height}
 - FPS: ${settings.fps}
-- Duration: exactly ${scene.duration} seconds
+- Duration: exactly ${sceneDuration} seconds; narration lasts ${audioDuration} seconds
 - Style: ${settings.style}
 
 REQUIRED OUTPUT JSON:
@@ -112,7 +176,7 @@ TECHNICAL CONTRACT — FOLLOW EXACTLY:
    window.__timelines["${scene.id}"] = tl;
 6. Use gsap.fromTo() rather than gsap.from() so seeking and re-rendering are deterministic.
 7. Animate all key visual elements deliberately. Use meaningful sequencing, easing, stagger, drawing/revealing SVG paths, counters or diagram connections where suitable.
-8. The timeline must not exceed ${scene.duration} seconds. Finish by that time.
+8. The timeline must not exceed ${sceneDuration} seconds. Finish by that time.
 9. Set initial visual states in CSS or fromTo start values. Do not rely on infinite animation, setInterval, requestAnimationFrame, or time-based loops.
 10. Make the scene visually complete at frame 0 and at its final frame. Use a full-canvas composition with thoughtful negative space.
 11. Avoid tiny text. Prioritize visual communication over dense labels.
@@ -125,15 +189,19 @@ The scene should look like a polished, premium technology documentary motion gra
 }
 
 export function buildAllSceneCodePrompt({ scenes, settings, creativeDirection }) {
-  const scenePrompts = scenes.map((scene, index) => `
+  const scenePrompts = scenes.map((item, index) => {
+    const { timing, ...scene } = item;
+    return `
 SCENE ${scene.id} (${index + 1} of ${scenes.length})
 ${buildSceneCodePrompt({
   scene,
   settings,
   creativeDirection,
-  previousSceneTitles: scenes.slice(0, index).map(item => item.title)
+  previousSceneTitles: scenes.slice(0, index).map(previous => previous.title),
+  timing
 })}
-`).join("\n");
+`;
+  }).join("\n");
 
   return `
 You are an expert creative developer writing original motion-graphics scenes for HyperFrames.

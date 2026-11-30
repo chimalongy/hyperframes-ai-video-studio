@@ -3,9 +3,9 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
-  Aperture, Clapperboard, WandSparkles, Film, Code2,
+  Aperture, Clapperboard, WandSparkles, Film, Code2, AudioLines,
   Play, Download, ChevronDown, ChevronUp, LoaderCircle, CheckCircle2,
-  AlertCircle, Clock3, Layers3, Settings2, RefreshCw
+  AlertCircle, Clock3, Layers3, Settings2, RefreshCw, Copy, ClipboardPaste, X
 } from "lucide-react";
 
 const DEFAULT_SCRIPT = `Artificial intelligence does not need a traditional database to remember information. Instead, some AI systems convert information into numerical representations called vectors.
@@ -33,6 +33,13 @@ export default function Home() {
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState({});
   const [downloadUrl, setDownloadUrl] = useState("");
+  const [scenePlanJobId, setScenePlanJobId] = useState("");
+  const [copyingPlanPrompt, setCopyingPlanPrompt] = useState(false);
+  const [planPromptCopied, setPlanPromptCopied] = useState(false);
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [planJson, setPlanJson] = useState("");
+  const [savingPlan, setSavingPlan] = useState(false);
+  const [planError, setPlanError] = useState("");
 
   const wordCount = useMemo(() => script.trim() ? script.trim().split(/\s+/).length : 0, [script]);
 
@@ -40,6 +47,7 @@ export default function Home() {
     setError("");
     setDownloadUrl("");
     setResult(null);
+    setScenePlanJobId("");
     setBusy("generate");
     setProgress("Queueing scene generation on Cloudflare Workflows...");
     try {
@@ -50,6 +58,7 @@ export default function Home() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not queue scene generation.");
+      setScenePlanJobId(data.jobId);
 
       let completed = false;
       while (!completed) {
@@ -62,7 +71,7 @@ export default function Home() {
           completed = true;
           setResult(status.result);
           setExpanded(Object.fromEntries(status.result.scenes.map((scene, index) => [scene.id, index === 0])));
-          setProgress(`Generated ${status.result.scenes.length} independent scene implementations.`);
+          setProgress(`Planned ${status.result.scenes.length} scenes. Start production to generate audio, transcription, and timed scene code.`);
         } else if (status.status === "failed") {
           throw new Error(status.error || "Scene generation failed.");
         } else {
@@ -85,11 +94,18 @@ export default function Home() {
       const response = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script, videoTitle: result.videoTitle, scenes: result.scenes, settings: result.settings })
+        body: JSON.stringify({
+          sceneGenerationJobId: scenePlanJobId || undefined,
+          script,
+          videoTitle: result.videoTitle,
+          creativeDirection: result.creativeDirection,
+          scenes: result.scenes,
+          settings: result.settings
+        })
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not queue video job.");
-      setProgress(`Job ${data.jobId} queued. Kokoro is generating narration for each scene...`);
+      setProgress(`Job ${data.jobId} queued. Kokoro is generating narration before timed scene code...`);
       let completed = false;
       while (!completed) {
         await new Promise(resolve => setTimeout(resolve, 5000));
@@ -121,7 +137,66 @@ export default function Home() {
   }
 
   function updateSetting(key, value) {
+    setPlanPromptCopied(false);
     setSettings(prev => ({ ...prev, [key]: value }));
+  }
+
+  async function copyScenePlanPrompt() {
+    setCopyingPlanPrompt(true);
+    setPlanPromptCopied(false);
+    try {
+      const response = await fetch("/api/generate/prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script, settings })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not build scene-planning prompt.");
+      await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
+      setPlanPromptCopied(true);
+    } catch (err) {
+      setError(err.message || "Could not copy scene-planning prompt.");
+    } finally {
+      setCopyingPlanPrompt(false);
+    }
+  }
+
+  async function saveManualPlan(event) {
+    event.preventDefault();
+    setPlanError("");
+    let plan;
+    try {
+      plan = JSON.parse(planJson);
+    } catch {
+      setPlanError("Enter valid JSON before saving.");
+      return;
+    }
+    if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+      setPlanError("Paste a JSON object containing videoTitle, creativeDirection, and scenes.");
+      return;
+    }
+
+    setSavingPlan(true);
+    try {
+      const response = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script, settings, plan })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not save manual scene plan.");
+      setScenePlanJobId(data.jobId);
+      setResult(data.result);
+      setExpanded(Object.fromEntries(data.result.scenes.map((scene, index) => [scene.id, index === 0])));
+      setDownloadUrl("");
+      setProgress(`Saved ${data.result.scenes.length} manually provided scenes. Start production when ready.`);
+      setPlanModalOpen(false);
+      setPlanJson("");
+    } catch (err) {
+      setPlanError(err.message || "Could not save manual scene plan.");
+    } finally {
+      setSavingPlan(false);
+    }
   }
 
   return (
@@ -155,7 +230,7 @@ export default function Home() {
           Turn a script into a <span className="text-indigo-300">moving visual story.</span>
         </h1>
         <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-400 md:text-base">
-          Groq plans the story and writes original scene code. Kokoro narrates every scene with one consistent voice; Whisper supplies word timings; HyperFrames and FFmpeg on Modal render and assemble the final video.
+          Groq plans the story. Kokoro narrates every scene with one consistent voice, then Whisper supplies word timings so Groq can generate precisely timed scene code before HyperFrames and FFmpeg render the final video.
         </p>
       </section>
 
@@ -170,7 +245,7 @@ export default function Home() {
               className="field min-h-[330px] resize-y p-4 text-sm leading-7"
               placeholder="Paste your complete narration script here..."
               value={script}
-              onChange={event => setScript(event.target.value)}
+              onChange={event => { setPlanPromptCopied(false); setScript(event.target.value); }}
             />
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs text-slate-500">Scene planning preserves the original narration excerpts.</span>
@@ -211,8 +286,31 @@ export default function Home() {
             disabled={busy !== "" || !script.trim()}
             className="btn-primary flex h-14 w-full items-center justify-center gap-2 rounded-xl text-sm"
           >
-            {busy === "generate" ? <><LoaderCircle size={18} className="animate-spin" /> Generating scene plan and code...</> : <><WandSparkles size={18} /> Analyse script & generate every scene</>}
+            {busy === "generate" ? <><LoaderCircle size={18} className="animate-spin" /> Planning scenes...</> : <><WandSparkles size={18} /> Analyse script & plan scenes</>}
           </button>
+          <div className="rounded-xl border border-white/[.08] bg-black/15 p-4">
+            <div className="mb-2 text-xs font-semibold text-slate-300">Manual scene planning</div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={copyScenePlanPrompt}
+                disabled={script.trim().length < 80 || busy !== "" || copyingPlanPrompt}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.05] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {copyingPlanPrompt ? <LoaderCircle size={14} className="animate-spin" /> : <Copy size={14} />}
+                {copyingPlanPrompt ? "Preparing..." : planPromptCopied ? "Prompt copied" : "Copy system prompt"}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setError(""); setPlanError(""); setPlanModalOpen(true); }}
+                disabled={script.trim().length < 80 || busy !== "" || savingPlan}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/10 px-3 py-2 text-xs text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.05] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ClipboardPaste size={14} /> Paste scene plans
+              </button>
+            </div>
+            <p className="mt-2 text-[10px] leading-5 text-slate-500">The copied request includes the full prompt, JSON schema, model, and generation parameters. The API key is not included.</p>
+          </div>
         </section>
 
         <aside className="space-y-5">
@@ -223,9 +321,9 @@ export default function Home() {
             </div>
             <div className="space-y-4">
               <PipelineStep icon={<Layers3 size={17}/>} title="1. Script analysis" description="Groq identifies narrative beats and creates the scene breakdown." active={busy === "generate"} done={!!result} />
-              <PipelineStep icon={<Code2 size={17}/>} title="2. Scene code generation" description="Groq writes original HTML, CSS, SVG and GSAP code for every scene." active={busy === "generate"} done={!!result} />
-              <PipelineStep icon={<Film size={17}/>} title="3. Render individual scenes" description="Modal renders each scene and uploads its MP4 directly to Cloudflare R2." active={busy === "render"} done={!!downloadUrl} />
-              <PipelineStep icon={<Clapperboard size={17}/>} title="4. Merge final video" description="Modal assembles the final MP4 and uploads it directly to Cloudflare R2." active={busy === "render" && progress.includes("assembling")} done={!!downloadUrl} />
+              <PipelineStep icon={<AudioLines size={17}/>} title="2. Narration & timing" description="Kokoro generates audio, then Whisper provides word and phrase timings." active={busy === "render"} done={!!downloadUrl} />
+              <PipelineStep icon={<Code2 size={17}/>} title="3. Timed scene code" description="Groq uses the actual narration duration and transcript timings to animate each scene." active={busy === "render" && (progress.includes("scene code") || progress.includes("scene_code"))} done={!!downloadUrl} />
+              <PipelineStep icon={<Film size={17}/>} title="4. Render & assemble" description="Modal renders the scenes and uploads the final MP4 to Cloudflare R2." active={busy === "render" && progress.includes("modal")} done={!!downloadUrl} />
             </div>
           </div>
 
@@ -260,14 +358,7 @@ export default function Home() {
                         <div><div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Visual direction</div><p className="text-xs leading-5 text-slate-300">{scene.visualDescription}</p></div>
                         <div><div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Animation plan</div><p className="text-xs leading-5 text-slate-300">{scene.animationPlan}</p></div>
                         <div><div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Narration excerpt</div><p className="text-xs leading-5 text-slate-400">{scene.narration}</p></div>
-                        <details className="group">
-                          <summary className="cursor-pointer text-xs text-indigo-300">Inspect generated scene code</summary>
-                          <div className="mt-2 max-h-64 overflow-auto rounded-lg bg-black/40 p-3">
-                            <div className="mb-2 text-[10px] text-slate-500">HTML</div><pre className="mono whitespace-pre-wrap break-words text-[10px] leading-5 text-slate-300">{scene.code.html}</pre>
-                            <div className="mb-2 mt-4 text-[10px] text-slate-500">CSS</div><pre className="mono whitespace-pre-wrap break-words text-[10px] leading-5 text-slate-300">{scene.code.css}</pre>
-                            <div className="mb-2 mt-4 text-[10px] text-slate-500">JAVASCRIPT</div><pre className="mono whitespace-pre-wrap break-words text-[10px] leading-5 text-slate-300">{scene.code.javascript}</pre>
-                          </div>
-                        </details>
+                        <p className="text-xs leading-5 text-slate-500">Scene code is generated during production after narration and transcription, using this scene's actual audio duration and timing cues.</p>
                       </div>
                     )}
                   </div>
@@ -275,7 +366,7 @@ export default function Home() {
               </div>
 
               <button onClick={render} disabled={busy !== ""} className="btn-primary mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl text-sm">
-                {busy === "render" ? <><LoaderCircle size={17} className="animate-spin"/> Rendering scenes...</> : <><Play size={17}/> Render all scenes & merge</>}
+                {busy === "render" ? <><LoaderCircle size={17} className="animate-spin"/> Producing video...</> : <><Play size={17}/> Generate audio, timed scene code & video</>}
               </button>
 
               {downloadUrl && (
@@ -306,6 +397,40 @@ export default function Home() {
         <span>FrameForge AI · Code-first video generation</span>
         <span>Next.js 16 · Groq · HyperFrames · FFmpeg</span>
       </footer>
+
+      {planModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" role="presentation">
+          <section role="dialog" aria-modal="true" aria-labelledby="paste-plan-title" className="panel w-full max-w-3xl rounded-2xl p-5 shadow-2xl md:p-6">
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h2 id="paste-plan-title" className="text-base font-semibold">Paste scene plan JSON</h2>
+                <p className="mt-1 text-xs leading-5 text-slate-400">Paste the complete JSON object returned by the copied scene-planning request. Scene IDs are assigned in order.</p>
+              </div>
+              <button type="button" aria-label="Close dialog" onClick={() => setPlanModalOpen(false)} className="rounded-lg p-2 text-slate-400 hover:bg-white/[.06] hover:text-white">
+                <X size={17} />
+              </button>
+            </div>
+            <form onSubmit={saveManualPlan} className="space-y-4">
+              <textarea
+                value={planJson}
+                onChange={event => setPlanJson(event.target.value)}
+                rows={16}
+                spellCheck="false"
+                placeholder={'{\n  "videoTitle": "A short title",\n  "creativeDirection": "Overall visual concept",\n  "scenes": [\n    {\n      "title": "Scene title",\n      "narration": "Exact script excerpt",\n      "visualDescription": "What appears on screen",\n      "animationPlan": "How the scene changes",\n      "duration": 7,\n      "transitionOut": "How the scene concludes"\n    }\n  ]\n}'}
+                className="w-full resize-y rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs leading-5 text-slate-200 outline-none focus:border-indigo-300/40"
+              />
+              {planError && <p role="alert" className="rounded-lg border border-red-300/15 bg-red-400/[.05] p-3 text-xs leading-5 text-red-200">{planError}</p>}
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setPlanModalOpen(false)} className="rounded-lg border border-white/10 px-4 py-2 text-xs text-slate-300 hover:bg-white/[.05]">Cancel</button>
+                <button type="submit" disabled={savingPlan || busy !== ""} className="inline-flex items-center gap-2 rounded-lg bg-indigo-400/15 px-4 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-400/20 disabled:cursor-not-allowed disabled:opacity-40">
+                  {savingPlan && <LoaderCircle size={14} className="animate-spin" />}
+                  {savingPlan ? "Saving plan..." : "Save scene plan"}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

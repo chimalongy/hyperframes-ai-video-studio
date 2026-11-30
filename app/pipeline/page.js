@@ -113,7 +113,9 @@ function SceneCard({
       {operationErrors.length > 0 && <p className="mb-3 rounded-lg border border-red-300/15 bg-red-400/[.05] p-2 text-[10px] leading-5 text-red-200">{operationErrors.join(" · ")}</p>}
       <div className="flex flex-wrap gap-2">
         <ActionButton onClick={onPlan} icon={<FileText size={13} />}>Scene plan</ActionButton>
-        <ActionButton onClick={onCode} icon={<Code2 size={13} />}>Code</ActionButton>
+        <ActionButton onClick={onCode} disabled={!scene.code} icon={<Code2 size={13} />}>
+          {scene.code ? "Code" : "Code pending"}
+        </ActionButton>
         {onCopyCodePrompt && <ActionButton
           onClick={onCopyCodePrompt}
           disabled={copyDisabled}
@@ -341,10 +343,11 @@ export default function PipelinePage() {
   }
 
   function sceneCodeStatus(scene) {
-    const saved = pipeline[`scene_code_${scene.id}`]?.status;
+    const saved = (job?.kind === "scene" ? linkedVideoJob?.pipeline : pipeline)?.[`scene_code_${scene.id}`]?.status;
     if (saved) return saved;
     if (scene.code || job?.pipeline_data?.sceneCode?.[scene.id]) return "completed";
-    return stageStatus("scene_code") === "running" ? "running" : "pending";
+    const status = job?.kind === "scene" ? linkedVideoJob?.pipeline?.scene_code?.status : stageStatus("scene_code");
+    return status === "running" ? "running" : "pending";
   }
 
   function assetStatus(asset, parentStatus) {
@@ -374,7 +377,8 @@ export default function PipelinePage() {
     setError("");
     try {
       const query = sceneId ? `?sceneId=${encodeURIComponent(sceneId)}` : "";
-      const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code${query}`, { cache: "no-store" });
+      const base = job.kind === "video" ? `/api/jobs/${encodeURIComponent(job.id)}/scene-code` : `/api/generate/${encodeURIComponent(job.id)}/scene-code`;
+      const response = await fetch(`${base}${query}`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not build the Groq request.");
       await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
@@ -389,8 +393,9 @@ export default function PipelinePage() {
   }
 
   async function saveManualSceneCode(payload) {
-    if (!job) throw new Error("Select a scene generation job first.");
-    const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code`, {
+    if (!job) throw new Error("Select a video job first.");
+    const base = job.kind === "video" ? `/api/jobs/${encodeURIComponent(job.id)}/scene-code` : `/api/generate/${encodeURIComponent(job.id)}/scene-code`;
+    const response = await fetch(base, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload)
@@ -601,10 +606,6 @@ export default function PipelinePage() {
   const planStatus = job?.kind === "scene"
     ? stageStatus("script_analysis")
     : scenes.length ? "completed" : "pending";
-  const allSceneCodeSaved = job?.kind === "scene" && scenes.length > 0 && scenes.every(scene => {
-    const code = scene.code || job.pipeline_data?.sceneCode?.[scene.id];
-    return code && ["html", "css", "javascript", "designNotes"].every(field => typeof code[field] === "string" && code[field].trim());
-  });
   const linkedVideoJobId = job?.kind === "scene" ? job.pipeline_data?.videoJobId : null;
   const linkedVideoJob = linkedVideoJobId
     ? jobs.find(item => item.kind === "video" && item.id === linkedVideoJobId)
@@ -619,9 +620,9 @@ export default function PipelinePage() {
     }
     return "pending";
   }
-  const downstreamStages = ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"];
+  const downstreamStages = ["kokoro_audio", "whisper_transcription", "scene_code", "modal_submission", "modal_render", "finalize"];
   const overallStages = job?.kind === "scene"
-    ? ["script_analysis", "scene_code", ...downstreamStages]
+    ? ["script_analysis", ...downstreamStages]
     : downstreamStages;
   const stageProgressStatus = key => job?.kind === "scene" && downstreamStages.includes(key)
     ? linkedStageStatus(key)
@@ -639,7 +640,7 @@ export default function PipelinePage() {
   const canRetry = (key, status) => status === "failed" || status === "cancelled" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
 
   async function startVideoProduction() {
-    if (!job || job.kind !== "scene" || !allSceneCodeSaved) return;
+    if (!job || job.kind !== "scene") return;
     setStartingProduction(true);
     setNotice("");
     setError("");
@@ -653,7 +654,7 @@ export default function PipelinePage() {
       if (!response.ok) throw new Error(data.error || "Could not start video production.");
       setNotice(data.reused
         ? `Opened existing video-production workflow ${data.jobId}.`
-        : `Started audio, transcription, and rendering workflow ${data.jobId}.`);
+        : `Started audio, transcription, timed scene-code, and rendering workflow ${data.jobId}.`);
       await refresh();
       setSelected(`video:${data.jobId}`);
       setDetailRefresh(value => value + 1);
@@ -754,38 +755,6 @@ export default function PipelinePage() {
                     <Connector />
                     <FlowNode
                       index={3}
-                      title="Generate scene code"
-                      description={`Create the HTML, CSS and JavaScript implementation for ${scenes.length} scenes`}
-                      status={topCodeStatus}
-                      onOpen={() => showStage("Scene code generation", "scene_code")}
-                      error={topCodeStatus === "failed" ? pipeline.scene_code?.error : null}
-                      onRetry={canRetry("scene_code", topCodeStatus) ? () => retry("scene_code") : null}
-                      retrying={retrying === "scene_code"}
-                    >
-                      {scenes.length > 0 && (
-                        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-4">
-                          <ActionButton
-                            onClick={() => copyGroqRequest()}
-                            disabled={!!copyingRequestSceneId}
-                            icon={copyingRequestSceneId === "all"
-                              ? <LoaderCircle size={13} className="animate-spin" />
-                              : <Copy size={13} />}
-                          >
-                            {copyingRequestSceneId === "all" ? "Copying..." : "Copy all-scenes prompt"}
-                          </ActionButton>
-                          <ActionButton
-                            onClick={() => showPasteSceneCode()}
-                            icon={<ClipboardPaste size={13} />}
-                          >
-                            Paste all-scenes JSON
-                          </ActionButton>
-                          <p className="basis-full text-[10px] leading-5 text-slate-500">The prompt covers all {scenes.length} scenes. Paste one JSON object keyed by scene ID. The copied request includes model and generation parameters, but never the API key.</p>
-                        </div>
-                      )}
-                    </FlowNode>
-                    <Connector />
-                    <FlowNode
-                      index={4}
                       title="Generate audio with Kokoro"
                       description={`Generate narration audio for ${scenes.length} scenes`}
                       status={linkedStageStatus("kokoro_audio")}
@@ -798,24 +767,35 @@ export default function PipelinePage() {
                         ) : (
                           <ActionButton
                             onClick={startVideoProduction}
-                            disabled={!allSceneCodeSaved || startingProduction}
+                            disabled={startingProduction}
                             icon={startingProduction ? <LoaderCircle size={13} className="animate-spin" /> : <Play size={13} />}
                           >
-                            {startingProduction ? "Starting production..." : "Start audio, transcription & rendering"}
+                            {startingProduction ? "Starting production..." : "Start audio, transcription, scene code & rendering"}
                           </ActionButton>
                         )}
-                        {!allSceneCodeSaved && !linkedVideoJobId && <span className="text-[10px] text-slate-500">All scene code must be saved before production can start.</span>}
                       </div>
                     </FlowNode>
                     <Connector />
                     <FlowNode
-                      index={5}
+                      index={4}
                       title="Transcribe each scene with Whisper"
                       description={`Create word timings for narration in all ${scenes.length} scenes`}
                       status={linkedStageStatus("whisper_transcription")}
                       onOpen={() => openProductionStage("Whisper transcription")}
                       error={linkedVideoJob?.pipeline?.whisper_transcription?.error}
                     />
+                    <Connector />
+                    <FlowNode
+                      index={5}
+                      title="Generate scene code"
+                      description="Use the actual narration duration and Whisper word timings to generate each scene"
+                      status={linkedStageStatus("scene_code")}
+                      onOpen={() => openProductionStage("Timed scene code")}
+                      error={linkedVideoJob?.pipeline?.scene_code?.error}
+                    >
+                      {!linkedVideoJobId && <p className="mt-3 text-[10px] leading-5 text-slate-500">This starts after audio and transcription. Start production above to generate timing-aware scene code.</p>}
+                      {linkedVideoJobId && <ActionButton onClick={() => setSelected(`video:${linkedVideoJobId}`)} icon={<Play size={13} />}>Open video production</ActionButton>}
+                    </FlowNode>
                     <Connector />
                     <FlowNode
                       index={6}
@@ -872,6 +852,37 @@ export default function PipelinePage() {
                     <Connector />
                     <FlowNode
                       index={5}
+                      title="Generate timed scene code"
+                      description="Use each narration duration and Whisper word timings to generate the scene implementations"
+                      status={topCodeStatus}
+                      onOpen={() => showStage("Timed scene code generation", "scene_code")}
+                      error={pipeline.scene_code?.error}
+                      onRetry={!["running", "queued", "cancel_requested"].includes(job.status) && canRetry("scene_code", topCodeStatus)
+                        ? () => retry("scene_code")
+                        : null}
+                      retrying={retrying === "scene_code"}
+                    >
+                      <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-4">
+                        <ActionButton
+                          onClick={() => copyGroqRequest()}
+                          disabled={transcriptStatusOverall !== "completed" || !!copyingRequestSceneId}
+                          icon={copyingRequestSceneId === "all" ? <LoaderCircle size={13} className="animate-spin" /> : <Copy size={13} />}
+                        >
+                          {copyingRequestSceneId === "all" ? "Copying..." : "Copy all-scenes prompt"}
+                        </ActionButton>
+                        <ActionButton
+                          onClick={() => showPasteSceneCode()}
+                          disabled={transcriptStatusOverall !== "completed" || ["running", "queued", "cancel_requested"].includes(job.status)}
+                          icon={<ClipboardPaste size={13} />}
+                        >
+                          Paste all-scenes JSON
+                        </ActionButton>
+                        <p className="basis-full text-[10px] leading-5 text-slate-500">The prompt includes measured narration duration and Whisper timings for every scene. Paste one JSON object keyed by scene ID. The API key is never copied.</p>
+                      </div>
+                    </FlowNode>
+                    <Connector />
+                    <FlowNode
+                      index={6}
                       title="Submit render to Modal"
                       description="Send scene code, narration audio, transcripts, and render settings to the renderer"
                       status={submissionStatus}
@@ -882,7 +893,7 @@ export default function PipelinePage() {
                     />
                     <Connector />
                     <FlowNode
-                      index={6}
+                      index={7}
                       title="Render scenes and assemble video"
                       description={`${job.progress?.completedScenes ?? 0} of ${job.progress?.totalScenes ?? scenes.length} scenes rendered${job.progress?.currentScene ? ` · current: ${job.progress.currentScene}` : ""}${job.stage ? ` · ${job.stage.replaceAll("_", " ")}` : ""}${job.progress?.percentage != null ? ` (${job.progress.percentage}%)` : ""}`}
                       status={renderStatusOverall}
@@ -898,7 +909,7 @@ export default function PipelinePage() {
                     />
                     <Connector />
                     <FlowNode
-                      index={7}
+                      index={8}
                       title="Finalize and save video"
                       description={job.result?.finalUrl ? "Final video is ready in Cloudflare R2" : "Save the final result and mark the video job complete"}
                       status={finalStatus}
@@ -927,6 +938,9 @@ export default function PipelinePage() {
                         const transcript = assetByScene.get(`${scene.id}:transcript`);
                         const rendered = assetByScene.get(`${scene.id}:rendered_scene`);
                         const codeStatus = sceneCodeStatus(scene);
+                        const sceneTranscriptStatus = transcriptStatus(scene, transcript);
+                        const codeTimingReady = job.kind === "video" && sceneTranscriptStatus === "completed";
+                        const manualCodeAvailable = codeTimingReady && !["running", "queued", "cancel_requested"].includes(job.status);
                         const codeError = pipeline[`scene_code_${scene.id}`]?.error;
                         const transcriptError = pipeline[`whisper_transcription_${scene.id}`]?.error;
                         const operationErrors = [
@@ -940,17 +954,19 @@ export default function PipelinePage() {
                             index={index}
                             sceneCodeStatus={codeStatus}
                             audioStatus={assetStatus(audio, audioStatus)}
-                            transcriptStatus={transcriptStatus(scene, transcript)}
+                            transcriptStatus={sceneTranscriptStatus}
                             renderStatus={assetStatus(rendered, renderStatusOverall)}
                             operationErrors={operationErrors}
                             isVideo={job.kind === "video"}
                             onPlan={() => showScenePlan(scene, index)}
                             onCode={() => showCode(scene)}
-                            onCopyCodePrompt={job.kind === "scene" ? () => copyGroqRequest(scene.id) : null}
-                            onPasteCode={job.kind === "scene" ? () => showPasteSceneCode(scene.id) : null}
+                            onCopyCodePrompt={job.kind === "video" ? () => copyGroqRequest(scene.id) : null}
+                            onPasteCode={manualCodeAvailable ? () => showPasteSceneCode(scene.id) : null}
                             copyingPrompt={copyingRequestSceneId === scene.id}
-                            copyDisabled={!!copyingRequestSceneId}
-                            onRetryCode={job.kind === "scene" ? () => retry("scene_code", scene.id) : null}
+                            copyDisabled={!!copyingRequestSceneId || !codeTimingReady}
+                            onRetryCode={job.kind === "video" && !["running", "queued", "cancel_requested"].includes(job.status)
+                              ? () => retry("scene_code", scene.id)
+                              : null}
                             codeRetrying={retrying === `scene_code:${scene.id}`}
                             onAudio={() => showAudio(scene, audio)}
                             onTranscript={() => showTranscript(scene, transcript)}

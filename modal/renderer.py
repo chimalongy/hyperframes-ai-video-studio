@@ -12,6 +12,7 @@ and copied to each scene's composition directory so HyperFrames and Chromium res
 it locally (via ./gsap.min.js) without any external CDN network dependencies.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -187,6 +188,11 @@ def _safe_id(value: Any) -> str:
     return result
 
 
+def _content_hash(value: Any) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def _validate_audio_url(audio_url: str, public_url: str) -> None:
     parsed = urllib.parse.urlparse(audio_url)
     allowed = urllib.parse.urlparse(public_url)
@@ -302,11 +308,24 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
     if settings["fps"] not in (24, 30, 60):
         raise ValueError("FPS must be 24, 30 or 60.")
 
+    render_version = _content_hash({
+        "settings": settings,
+        "scenes": [
+            {
+                "id": scene.get("id"),
+                "code": scene.get("code") or {},
+                "audioUrl": (scene.get("audio") or {}).get("url"),
+                "audioDuration": (scene.get("audio") or {}).get("duration"),
+                "duration": scene.get("duration"),
+            }
+            for scene in scenes
+        ],
+    })
     credentials = payload.get("r2_credentials") or {}
     root = Path(tempfile.mkdtemp(prefix=f"frameforge-{job_id[:12]}-"))
     scene_files: list[Path] = []
     scene_results: list[dict[str, Any]] = []
-    final_key = f"frameforge/jobs/{job_id}/output/final-video.mp4"
+    final_key = f"frameforge/jobs/{job_id}/output/final-{render_version}.mp4"
 
     try:
         s3, bucket, public_base = _r2_client(credentials)
@@ -320,7 +339,14 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Scene {scene_id} has no narration audio URL.")
             _validate_audio_url(str(audio_url), public_base)
 
-            scene_key = f"frameforge/jobs/{job_id}/scenes/{index + 1:03d}-{scene_id}.mp4"
+            scene_version = _content_hash({
+                "settings": settings,
+                "code": scene.get("code") or {},
+                "audioUrl": audio_url,
+                "audioDuration": audio.get("duration"),
+                "duration": scene.get("duration"),
+            })
+            scene_key = f"frameforge/jobs/{job_id}/scenes/{index + 1:03d}-{scene_id}-{scene_version}.mp4"
             scene_path = root / f"{index + 1:03d}-{scene_id}.mp4"
             reused = False
             try:
@@ -337,14 +363,25 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
             audio_duration = float(audio.get("duration") or 0)
             planned_duration = float(scene.get("duration") or 0)
+            scene_dir = root / f"composition-{index + 1:03d}"
+            scene_dir.mkdir(parents=True, exist_ok=True)
+            audio_path = scene_dir / "narration-audio"
+            _download(str(audio_url), audio_path, public_base)
+            measured_audio_duration = _probe_duration(audio_path)
+            if measured_audio_duration is None and audio_duration <= 0:
+                raise RuntimeError(f"Could not determine the audio duration for scene {scene_id}.")
+            audio_duration = max(audio_duration, measured_audio_duration or 0)
             duration = max(planned_duration, audio_duration)
             if not 1 <= duration <= MAX_SCENE_DURATION:
                 raise ValueError(f"Scene {scene_id} duration is outside 1-{MAX_SCENE_DURATION} seconds.")
 
-            if not reused:
-                scene_dir = root / f"composition-{index + 1:03d}"
-                scene_dir.mkdir(parents=True, exist_ok=True)
+            if reused:
+                cached_duration = _probe_duration(scene_path)
+                if cached_duration is None or cached_duration + 0.1 < duration:
+                    scene_path.unlink()
+                    reused = False
 
+            if not reused:
                 # Copy bundled local GSAP file into the scene composition directory
                 # so HyperFrames' static server and Chromium resolve it without external CDN calls.
                 gsap_copied = False
@@ -374,14 +411,18 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 if not raw_video.exists() or raw_video.stat().st_size == 0:
                     raise RuntimeError(f"HyperFrames did not produce a video for {scene_id}.")
 
-                audio_path = scene_dir / "narration-audio"
-                _download(str(audio_url), audio_path, public_base)
+                raw_video_duration = _probe_duration(raw_video)
+                if raw_video_duration is None:
+                    raise RuntimeError(f"Could not determine the rendered video duration for scene {scene_id}.")
+                video_padding = max(0, duration - raw_video_duration)
                 _run(
                     [
                         "ffmpeg", "-y", "-i", str(raw_video), "-i", str(audio_path),
-                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                        "-c:a", "aac", "-b:a", "192k", "-af", "apad",
-                        "-shortest", "-movflags", "+faststart", str(scene_path),
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-vf", f"tpad=stop_mode=clone:stop_duration={video_padding:.3f}",
+                        "-af", "apad", "-t", f"{duration:.3f}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(scene_path),
                     ],
                     scene_dir,
                     timeout=600,

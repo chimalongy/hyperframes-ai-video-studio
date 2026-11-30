@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
+import { getGroqSettings } from "@/lib/groq-settings";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -22,30 +23,34 @@ export async function POST(request) {
     let videoTitle = body.videoTitle || "Untitled video";
     let scenes = body.scenes;
     let settings = body.settings || {};
+    let creativeDirection = body.creativeDirection || "";
 
     if (body.sceneGenerationJobId) {
       if (typeof body.sceneGenerationJobId !== "string") {
         return NextResponse.json({ error:"Scene generation job ID must be a string." }, { status:400 });
       }
       sourceJobId = body.sceneGenerationJobId;
-      const sourceRows = await db()`SELECT id,script,result,pipeline_data
+      const sourceRows = await db()`SELECT id,script,result,pipeline,pipeline_data
         FROM scene_generation_jobs WHERE id=${sourceJobId}`;
       if (!sourceRows.length) return NextResponse.json({ error:"Scene generation job not found." }, { status:404 });
 
       sourceJob = sourceRows[0];
       const existingVideoId = sourceJob.pipeline_data?.videoJobId;
       if (existingVideoId) {
-        const existingRows = await db()`SELECT id,status,workflow_id FROM video_jobs WHERE id=${existingVideoId}`;
-        if (existingRows.length && existingRows[0].status !== "failed") {
-          return NextResponse.json({
-            jobId:existingRows[0].id,
-            workflowId:existingRows[0].workflow_id,
-            status:existingRows[0].status,
-            reused:true
-          }, { status:202 });
-        }
+        const existingRows = await db()`SELECT id,status,workflow_id,pipeline FROM video_jobs WHERE id=${existingVideoId}`;
         if (existingRows.length) {
           id = existingRows[0].id;
+          const existing = existingRows[0];
+          const active = ["queued", "running", "cancel_requested"].includes(existing.status);
+          const completedWithTimedCode = existing.status === "completed" && Boolean(existing.pipeline?.scene_code);
+          if (active || completedWithTimedCode) {
+            return NextResponse.json({
+              jobId:existing.id,
+              workflowId:existing.workflow_id,
+              status:existing.status,
+              reused:true
+            }, { status:202 });
+          }
           restartingExisting = true;
         }
       }
@@ -55,26 +60,33 @@ export async function POST(request) {
         ? plan.scenes
         : Array.isArray(sourceJob.pipeline_data?.scenes) ? sourceJob.pipeline_data.scenes : [];
       const codeMap = sourceJob.pipeline_data?.sceneCode || {};
-      scenes = sourceScenes.map(scene => ({
-        ...scene,
-        code: codeMap[scene.id] || scene.code
-      }));
+      scenes = sourceScenes.map(scene => {
+        const code = codeMap[scene.id] || scene.code;
+        const codeWasManual = sourceJob.pipeline?.[`scene_code_${scene.id}`]?.manual;
+        const prepared = { ...scene };
+        if (codeWasManual && code) prepared.code = code;
+        else delete prepared.code;
+        return prepared;
+      });
       script = sourceJob.script;
       videoTitle = sourceJob.result?.videoTitle || plan.videoTitle || videoTitle;
       settings = sourceJob.result?.settings || sourceJob.pipeline_data?.settings || settings;
+      creativeDirection = plan.creativeDirection || sourceJob.result?.creativeDirection || creativeDirection;
     }
 
     if (!script || !Array.isArray(scenes) || !scenes.length) {
       return NextResponse.json({ error:"Script and scenes are required." }, { status:400 });
     }
-    const sceneWithoutCode = scenes.find(scene => !completeCode(scene.code));
-    if (sceneWithoutCode) {
-      return NextResponse.json({ error:`Scene ${sceneWithoutCode.id || "unknown"} is missing complete generated code.` }, { status:400 });
+    if (scenes.some(scene => !completeCode(scene.code)) && !(await getGroqSettings()).apiKey) {
+      return NextResponse.json({ error:"GROQ_API_KEY is not configured. Save it in the Settings page." }, { status:400 });
     }
+    settings = { ...settings, creativeDirection };
 
     if (!id) id = crypto.randomUUID();
     if (restartingExisting) {
+      await db()`DELETE FROM video_job_assets WHERE job_id=${id}`;
       await db()`UPDATE video_jobs SET status='queued',stage='queued',error=NULL,
+        progress='{}'::jsonb,pipeline='{}'::jsonb,result=NULL,modal_call_id=NULL,workflow_id=NULL,
         video_title=${videoTitle},script=${script},settings=${JSON.stringify(settings)}::jsonb,
         scenes=${JSON.stringify(scenes)}::jsonb,updated_at=NOW() WHERE id=${id}`;
     } else {

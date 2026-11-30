@@ -4,12 +4,13 @@ import {
   buildGroqJsonRequest,
   buildSceneCodePrompt,
   buildScenePlanPrompt,
+  scenePlanSchema,
   sceneCodeSchema
 } from "./prompts.js";
 
 const STAGE_ORDER = {
-  scene: ["script_analysis", "scene_code"],
-  video: ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"]
+  scene: ["script_analysis"],
+  video: ["kokoro_audio", "whisper_transcription", "scene_code", "modal_submission", "modal_render", "finalize"]
 };
 
 function database(env) {
@@ -22,6 +23,10 @@ function response(data, status = 200) {
 function required(value, name) {
   if (!value) throw new Error(`${name} is not configured.`);
   return value;
+}
+function hasCompleteSceneCode(code) {
+  return code && ["html","css","javascript","designNotes"]
+    .every(field => typeof code[field] === "string" && code[field].trim());
 }
 function responseErrorMessage(data, raw) {
   for (const value of [data?.detail, data?.error, data?.message]) {
@@ -109,19 +114,6 @@ async function stepRun(step, env, kind, id, key, label, fn, retries = { limit: 2
   }
 }
 
-const planSchema = {
-  type: "object",
-  properties: {
-    videoTitle: { type: "string" },
-    creativeDirection: { type: "string" },
-    scenes: { type: "array", items: { type: "object", properties: {
-      id: { type: "string" }, title: { type: "string" }, narration: { type: "string" },
-      visualDescription: { type: "string" }, animationPlan: { type: "string" },
-      duration: { type: "number" }, transitionOut: { type: "string" }
-    }, required: ["id","title","narration","visualDescription","animationPlan","duration","transitionOut"] } }
-  },
-  required: ["videoTitle","creativeDirection","scenes"]
-};
 async function saveAsset(sql, { jobId, sceneId, assetType, url = null, storageKey = null, metadata = {} }) {
   const updated = await sql`UPDATE video_job_assets SET url=${url},storage_key=${storageKey},metadata=${JSON.stringify(metadata)}::jsonb
     WHERE job_id=${jobId} AND scene_id IS NOT DISTINCT FROM ${sceneId} AND asset_type=${assetType} RETURNING id`;
@@ -196,30 +188,46 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
 
     if (kind === "scene_code_child") {
       const childKey = `scene_code_${p.scene.id}`;
+      const targetKind = p.targetKind || "scene";
       try {
-        await stepRun(step, env, "scene", id, childKey, `Generate code: ${p.scene.title}`, async () => {
+        await stepRun(step, env, targetKind, id, childKey, `Generate code: ${p.scene.title}`, async () => {
           const apiKey = required(env.GROQ_API_KEY, "GROQ_API_KEY");
           const prompt = buildSceneCodePrompt({
             scene: p.scene,
             settings: p.settings,
             creativeDirection: p.creativeDirection || "",
-            previousSceneTitles: p.previousSceneTitles || []
+            previousSceneTitles: p.previousSceneTitles || [],
+            timing: p.timing
           });
           const code = await groqJson(apiKey, prompt, sceneCodeSchema, env.GROQ_MODEL);
           if (!["html","css","javascript","designNotes"].every(key => typeof code[key] === "string" && code[key].trim())) {
             throw new Error(`Groq returned incomplete code for ${p.scene.title}.`);
           }
-          const codeJson = JSON.stringify({ [p.scene.id]: code });
-          await sql`UPDATE scene_generation_jobs
-            SET pipeline_data=jsonb_set(COALESCE(pipeline_data,'{}'::jsonb),'{sceneCode}',
-              COALESCE(pipeline_data->'sceneCode','{}'::jsonb)||${codeJson}::jsonb,true)
-            WHERE id=${id}`;
+          if (targetKind === "video") {
+            await sql`UPDATE video_jobs AS job
+              SET scenes=(
+                SELECT jsonb_agg(
+                  CASE WHEN item.scene->>'id'=${p.scene.id}
+                    THEN item.scene||jsonb_build_object('code',${JSON.stringify(code)}::jsonb)
+                    ELSE item.scene
+                  END ORDER BY item.ordinality
+                )
+                FROM jsonb_array_elements(job.scenes) WITH ORDINALITY AS item(scene,ordinality)
+              )
+              WHERE job.id=${id}`;
+          } else {
+            const codeJson = JSON.stringify({ [p.scene.id]: code });
+            await sql`UPDATE scene_generation_jobs
+              SET pipeline_data=jsonb_set(COALESCE(pipeline_data,'{}'::jsonb),'{sceneCode}',
+                COALESCE(pipeline_data->'sceneCode','{}'::jsonb)||${codeJson}::jsonb,true)
+              WHERE id=${id}`;
+          }
           return { sceneId:p.scene.id };
         }, { limit: 0, delay: "10 seconds" });
         await notifyParent(env, p.parentWorkflowId, `scene-code-${p.scene.id}`, { sceneId:p.scene.id, status:"completed" });
         return { sceneId:p.scene.id, status:"completed" };
       } catch (error) {
-        await markStep(env, "scene", id, childKey, "failed", { error:String(error.message || error) });
+        await markStep(env, targetKind, id, childKey, "failed", { error:String(error.message || error) });
         await notifyParent(env, p.parentWorkflowId, `scene-code-${p.scene.id}`, { sceneId:p.scene.id, status:"failed", error:String(error.message || error) });
         throw error;
       }
@@ -241,6 +249,9 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             const detail = raw && typeof raw === "object" &&
               typeof raw.error === "string" && raw.error.trim() ? ` ${raw.error.trim()}` : "";
             throw new Error(`Whisper returned an incomplete transcript response.${detail}`);
+          }
+          if (!raw.text.trim() || !raw.segments.length || !raw.words.length) {
+            throw new Error("Whisper returned no usable timed words for this scene.");
           }
           const transcript = { text:raw.text, words:raw.words, segments:raw.segments };
           await saveAsset(sql, { jobId:id, sceneId:p.sceneId, assetType:"transcript", metadata:transcript });
@@ -273,7 +284,7 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         if (shouldRun("script_analysis")) {
           currentStage = "script_analysis";
           plan = await stepRun(step, env, kind, id, "script_analysis", "Groq script analysis", async () => {
-            const generated = await groqJson(apiKey, buildScenePlanPrompt(job.script, settings), planSchema, env.GROQ_MODEL);
+            const generated = await groqJson(apiKey, buildScenePlanPrompt(job.script, settings), scenePlanSchema, env.GROQ_MODEL);
             if (!Array.isArray(generated.scenes) || !generated.scenes.length || generated.scenes.length > 40) {
               throw new Error("Groq must return between 1 and 40 scenes.");
             }
@@ -291,70 +302,15 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         }
         if (!plan) throw new Error("Scene plan is missing. Retry script analysis first.");
 
-        if (shouldRun("scene_code")) {
-          currentStage = "scene_code";
-          const scenesToGenerate = p.sceneId
-            ? plan.scenes.filter(scene => scene.id === p.sceneId)
-            : plan.scenes;
-          if (!scenesToGenerate.length) throw new Error(`Scene ${p.sceneId} was not found in this plan.`);
-          if (!p.sceneId) {
-            await markStep(env, kind, id, "scene_code", "running", { label:"Generate each scene implementation" });
-          }
-          await step.do("spawn-scene-code-workers", async () => {
-            const instances = scenesToGenerate.map(scene => {
-              const index = plan.scenes.indexOf(scene);
-              return {
-                id:`${event.instanceId}-code-${scene.id}`.slice(0,100),
-                params:{
-                  kind:"scene_code_child", jobId:id, parentWorkflowId:event.instanceId,
-                  apiKey, config:p.config, scene, settings, creativeDirection:plan.creativeDirection || "",
-                  previousSceneTitles:plan.scenes.slice(0,index).map(item=>item.title)
-                }
-              };
-            });
-            const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
-            const fatal = batch.errors.filter(error=>error.code!==10405);
-            if (fatal.length) throw new Error(`Could not start scene code workers: ${fatal.map(error=>error.message).join("; ")}`);
-            return { count:instances.length };
-          });
-          for (const scene of scenesToGenerate) {
-            const result = await step.waitForEvent(`wait-code-${scene.id}`, {
-              type:`scene-code-${scene.id}`,
-              timeout:"2 hours"
-            });
-            if (result.payload?.status !== "completed") {
-              throw new Error(result.payload?.error || `Scene code generation failed for ${scene.id}.`);
-            }
-          }
-          const saved = await sql`SELECT pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
-          const codeMap = saved[0]?.pipeline_data?.sceneCode || {};
-          const completed = plan.scenes.map(scene => {
-            const code = codeMap[scene.id];
-            return code ? { ...scene, code } : scene;
-          });
-          const result = {
-            videoTitle:plan.videoTitle || "Untitled video",
-            creativeDirection:plan.creativeDirection || "",
-            settings,
-            scenes:completed
-          };
-          await sql`UPDATE scene_generation_jobs SET result=${JSON.stringify(result)}::jsonb,
-            pipeline_data=COALESCE(pipeline_data,'{}'::jsonb)||${JSON.stringify({scenes:completed})}::jsonb
-            WHERE id=${id}`;
-          const allCodeGenerated = plan.scenes.every(scene => codeMap[scene.id]);
-          if (p.sceneId) {
-            if (allCodeGenerated) {
-              await markStep(env, kind, id, "scene_code", "completed", { label:"All scene implementations generated", sceneCount:completed.length });
-              await sql`UPDATE scene_generation_jobs SET status='completed',stage='completed',error=NULL,updated_at=NOW() WHERE id=${id}`;
-            } else {
-              await sql`UPDATE scene_generation_jobs SET status='failed',stage='scene_code',
-                error='Some scenes still need code generation. Retry those scenes individually.',updated_at=NOW() WHERE id=${id}`;
-            }
-            return { jobId:id, sceneId:p.sceneId, status:"completed" };
-          }
-          if (!allCodeGenerated) throw new Error("Code generation is still missing for one or more scenes. Retry those scenes individually.");
-          await markStep(env, kind, id, "scene_code", "completed", { label:"All scene implementations generated", sceneCount:completed.length });
-        }
+        const result = {
+          videoTitle:plan.videoTitle || "Untitled video",
+          creativeDirection:plan.creativeDirection || "",
+          settings,
+          scenes:plan.scenes
+        };
+        await sql`UPDATE scene_generation_jobs SET result=${JSON.stringify(result)}::jsonb,
+          pipeline_data=COALESCE(pipeline_data,'{}'::jsonb)||${JSON.stringify({scenes:plan.scenes})}::jsonb
+          WHERE id=${id}`;
         await sql`UPDATE scene_generation_jobs SET status='completed',stage='completed',error=NULL,updated_at=NOW() WHERE id=${id}`;
         return { jobId:id, scenes:plan.scenes.length, status:"completed" };
       }
@@ -362,7 +318,7 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const jobs = await sql`SELECT * FROM video_jobs WHERE id=${id}`;
       if (!jobs.length) throw new Error(`Video job ${id} not found.`);
       const job = jobs[0];
-      const scenes = Array.isArray(job.scenes) ? job.scenes : [];
+      let scenes = Array.isArray(job.scenes) ? job.scenes : [];
       if (!scenes.length) throw new Error("The video job has no scenes.");
       const creds = credentials(env);
       let assets = await loadAssets(sql, id);
@@ -433,6 +389,67 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       }
 
       assets = await loadAssets(sql,id);
+      if (shouldRun("scene_code")) {
+        currentStage = "scene_code";
+        await markStep(env, kind, id, "scene_code", "running", {
+          label:"Generate scene code using narration timings"
+        });
+        const scenesToGenerate = p.sceneId
+          ? scenes.filter(scene => scene.id === p.sceneId)
+          : scenes.filter(scene => !hasCompleteSceneCode(scene.code));
+        if (p.sceneId && !scenesToGenerate.length) throw new Error(`Scene ${p.sceneId} was not found in this video job.`);
+        if (scenesToGenerate.length) required(env.GROQ_API_KEY,"GROQ_API_KEY");
+
+        await step.do("spawn-timed-scene-code-workers", async () => {
+          const instances = scenesToGenerate.map(scene => {
+            const audio = assets.get(`${scene.id}:audio`);
+            const transcript = assets.get(`${scene.id}:transcript`)?.metadata;
+            const audioDuration = Number(audio?.metadata?.duration);
+            if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}; run Kokoro audio first.`);
+            if (!Number.isFinite(audioDuration) || audioDuration <= 0) {
+              throw new Error(`A valid audio duration is missing for ${scene.id}.`);
+            }
+            if (!transcript || typeof transcript.text !== "string" || !transcript.text.trim()
+              || !Array.isArray(transcript.segments) || !transcript.segments.length
+              || !Array.isArray(transcript.words) || !transcript.words.length) {
+              throw new Error(`A complete Whisper transcript is missing for ${scene.id}.`);
+            }
+            const plannedDuration = Number(scene.duration) || audioDuration;
+            return {
+              id:`${event.instanceId}-code-${scene.id}`.slice(0,100),
+              params:{
+                kind:"scene_code_child", targetKind:"video", jobId:id, parentWorkflowId:event.instanceId,
+                config:p.config,
+                scene:{...scene, plannedDuration, duration:Math.max(plannedDuration,audioDuration)},
+                timing:{audioDuration,transcript}, settings:job.settings || {},
+                creativeDirection:job.settings?.creativeDirection || "",
+                previousSceneTitles:scenes.slice(0,scenes.indexOf(scene)).map(item=>item.title)
+              }
+            };
+          });
+          if (!instances.length) return { count:0 };
+          const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
+          const fatal = batch.errors.filter(error=>error.code!==10405);
+          if (fatal.length) throw new Error(`Could not start scene code workers: ${fatal.map(error=>error.message).join("; ")}`);
+          return { count:instances.length };
+        });
+        for (const scene of scenesToGenerate) {
+          const result = await step.waitForEvent(`wait-code-${scene.id}`, {
+            type:`scene-code-${scene.id}`,
+            timeout:"2 hours"
+          });
+          if (result.payload?.status !== "completed") {
+            throw new Error(result.payload?.error || `Scene code generation failed for ${scene.id}.`);
+          }
+        }
+        const saved = await sql`SELECT scenes FROM video_jobs WHERE id=${id}`;
+        scenes = Array.isArray(saved[0]?.scenes) ? saved[0].scenes : [];
+        const missingCode = scenes.find(scene => !hasCompleteSceneCode(scene.code));
+        if (missingCode) throw new Error(`Scene code is still missing for ${missingCode.id}.`);
+        await markStep(env, kind, id, "scene_code", "completed", {
+          label:"Scene code generated with narration timings", sceneCount:scenes.length
+        });
+      }
       const enriched = scenes.map(scene => {
         const audio = assets.get(`${scene.id}:audio`);
         const transcript = assets.get(`${scene.id}:transcript`)?.metadata || {};
