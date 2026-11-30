@@ -241,6 +241,7 @@ export default function PipelinePage() {
   const [detailError, setDetailError] = useState("");
   const [retrying, setRetrying] = useState("");
   const [copyingRequestSceneId, setCopyingRequestSceneId] = useState("");
+  const [startingProduction, setStartingProduction] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [modal, setModal] = useState(null);
@@ -518,6 +519,14 @@ export default function PipelinePage() {
       : <p className="text-sm text-slate-500">This stage has not started yet.</p>);
   }
 
+  function openProductionStage(title) {
+    if (linkedVideoJobId) {
+      setSelected(`video:${linkedVideoJobId}`);
+      return;
+    }
+    showModal(title, <p className="text-sm leading-6 text-slate-400">This stage starts after you launch video production. Use the button in the Kokoro audio step to start audio generation, per-scene transcription, rendering, and final assembly.</p>);
+  }
+
   function showFinalVideo() {
     const finalUrl = job?.result?.finalUrl || assetByScene.get(":final_video")?.url;
     showModal("Final video", finalUrl
@@ -555,14 +564,36 @@ export default function PipelinePage() {
     }
   }
 
-  const overallStages = job?.kind === "scene"
-    ? ["script_analysis", "scene_code"]
-    : ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"];
-  const completedStages = overallStages.filter(key => stageStatus(key) === "completed").length;
-  const percent = overallStages.length ? Math.round(completedStages / overallStages.length * 100) : 0;
   const planStatus = job?.kind === "scene"
     ? stageStatus("script_analysis")
     : scenes.length ? "completed" : "pending";
+  const allSceneCodeSaved = job?.kind === "scene" && scenes.length > 0 && scenes.every(scene => {
+    const code = scene.code || job.pipeline_data?.sceneCode?.[scene.id];
+    return code && ["html", "css", "javascript", "designNotes"].every(field => typeof code[field] === "string" && code[field].trim());
+  });
+  const linkedVideoJobId = job?.kind === "scene" ? job.pipeline_data?.videoJobId : null;
+  const linkedVideoJob = linkedVideoJobId
+    ? jobs.find(item => item.kind === "video" && item.id === linkedVideoJobId)
+    : null;
+  function linkedStageStatus(key) {
+    const saved = linkedVideoJob?.pipeline?.[key]?.status;
+    if (saved) return saved;
+    if (linkedVideoJob?.stage === key) {
+      if (linkedVideoJob.status === "failed") return "failed";
+      if (linkedVideoJob.status === "completed") return "completed";
+      return "running";
+    }
+    return "pending";
+  }
+  const downstreamStages = ["kokoro_audio", "whisper_transcription", "modal_submission", "modal_render", "finalize"];
+  const overallStages = job?.kind === "scene"
+    ? ["script_analysis", "scene_code", ...downstreamStages]
+    : downstreamStages;
+  const stageProgressStatus = key => job?.kind === "scene" && downstreamStages.includes(key)
+    ? linkedStageStatus(key)
+    : stageStatus(key);
+  const completedStages = overallStages.filter(key => stageProgressStatus(key) === "completed").length;
+  const percent = overallStages.length ? Math.round(completedStages / overallStages.length * 100) : 0;
   const topCodeStatus = stageStatus("scene_code");
   const audioStatus = stageStatus("kokoro_audio");
   const transcriptStatusOverall = stageStatus("whisper_transcription");
@@ -570,6 +601,32 @@ export default function PipelinePage() {
   const renderStatusOverall = stageStatus("modal_render");
   const finalStatus = stageStatus("finalize");
   const canRetry = (key, status) => status === "failed" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
+
+  async function startVideoProduction() {
+    if (!job || job.kind !== "scene" || !allSceneCodeSaved) return;
+    setStartingProduction(true);
+    setNotice("");
+    setError("");
+    try {
+      const response = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sceneGenerationJobId: job.id })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not start video production.");
+      setNotice(data.reused
+        ? `Opened existing video-production workflow ${data.jobId}.`
+        : `Started audio, transcription, and rendering workflow ${data.jobId}.`);
+      await refresh();
+      setSelected(`video:${data.jobId}`);
+      setDetailRefresh(value => value + 1);
+    } catch (error) {
+      setError(error.message || "Could not start video production.");
+    } finally {
+      setStartingProduction(false);
+    }
+  }
 
   return (
     <main className="mx-auto min-h-screen max-w-[1500px] px-5 py-7 md:px-8 md:py-10">
@@ -665,7 +722,7 @@ export default function PipelinePage() {
                       description={`Create the HTML, CSS and JavaScript implementation for ${scenes.length} scenes`}
                       status={topCodeStatus}
                       onOpen={() => showStage("Scene code generation", "scene_code")}
-                      error={pipeline.scene_code?.error}
+                      error={topCodeStatus === "failed" ? pipeline.scene_code?.error : null}
                       onRetry={canRetry("scene_code", topCodeStatus) ? () => retry("scene_code") : null}
                       retrying={retrying === "scene_code"}
                     >
@@ -690,6 +747,66 @@ export default function PipelinePage() {
                         </div>
                       )}
                     </FlowNode>
+                    <Connector />
+                    <FlowNode
+                      index={4}
+                      title="Generate audio with Kokoro"
+                      description={`Generate narration audio for ${scenes.length} scenes`}
+                      status={linkedStageStatus("kokoro_audio")}
+                      onOpen={() => openProductionStage("Kokoro audio")}
+                      error={linkedVideoJob?.pipeline?.kokoro_audio?.error}
+                    >
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        {linkedVideoJobId ? (
+                          <ActionButton onClick={() => setSelected(`video:${linkedVideoJobId}`)} icon={<Play size={13} />}>Open video production</ActionButton>
+                        ) : (
+                          <ActionButton
+                            onClick={startVideoProduction}
+                            disabled={!allSceneCodeSaved || startingProduction}
+                            icon={startingProduction ? <LoaderCircle size={13} className="animate-spin" /> : <Play size={13} />}
+                          >
+                            {startingProduction ? "Starting production..." : "Start audio, transcription & rendering"}
+                          </ActionButton>
+                        )}
+                        {!allSceneCodeSaved && !linkedVideoJobId && <span className="text-[10px] text-slate-500">All scene code must be saved before production can start.</span>}
+                      </div>
+                    </FlowNode>
+                    <Connector />
+                    <FlowNode
+                      index={5}
+                      title="Transcribe each scene with Whisper"
+                      description={`Create word timings for narration in all ${scenes.length} scenes`}
+                      status={linkedStageStatus("whisper_transcription")}
+                      onOpen={() => openProductionStage("Whisper transcription")}
+                      error={linkedVideoJob?.pipeline?.whisper_transcription?.error}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={6}
+                      title="Submit scenes to the renderer"
+                      description="Send scene code, audio, transcripts, and settings to Modal"
+                      status={linkedStageStatus("modal_submission")}
+                      onOpen={() => openProductionStage("Renderer submission")}
+                      error={linkedVideoJob?.pipeline?.modal_submission?.error}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={7}
+                      title="Render clips and assemble the video"
+                      description="Render each scene and merge the clips into a final video"
+                      status={linkedStageStatus("modal_render")}
+                      onOpen={() => openProductionStage("Modal rendering")}
+                      error={linkedVideoJob?.pipeline?.modal_render?.error}
+                    />
+                    <Connector />
+                    <FlowNode
+                      index={8}
+                      title="Finalize and save video"
+                      description="Save the final MP4 and mark production complete"
+                      status={linkedStageStatus("finalize")}
+                      onOpen={() => openProductionStage("Finalize video")}
+                      error={linkedVideoJob?.pipeline?.finalize?.error}
+                    />
                     <Connector />
                   </>
                 ) : (

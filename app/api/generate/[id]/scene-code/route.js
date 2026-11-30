@@ -151,13 +151,17 @@ export async function POST(request, { params }) {
     }
 
     if (allCodeSaved) {
-      nextPipeline.scene_code = {
+      const completedCodeStage = {
         ...(job.pipeline?.scene_code || {}),
         status: "completed",
         label: "All scene implementations generated",
         updatedAt: now,
         completedAt: now,
         sceneCount: scenes.length
+      };
+      delete completedCodeStage.error;
+      nextPipeline.scene_code = {
+        ...completedCodeStage
       };
     }
 
@@ -173,6 +177,7 @@ export async function POST(request, { params }) {
       sceneCode: codeMap,
       scenes: updatedScenes
     };
+    delete nextPipelineData.videoJobId;
 
     await db()`UPDATE scene_generation_jobs SET
       pipeline=${JSON.stringify(nextPipeline)}::jsonb,
