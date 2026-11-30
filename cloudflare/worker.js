@@ -136,7 +136,8 @@ async function saveAudioAssetsBatch(sql, jobId, audios, scenes) {
   const records = audios.map(audio => {
     const scene = scenes[Number(audio.scene_index) - 1];
     if (!scene || !audio.success || !audio.public_url) {
-      throw new Error(`Kokoro audio failed for scene ${audio.scene_index}.`);
+      const detail = typeof audio.error === "string" && audio.error.trim() ? `: ${audio.error.trim()}` : "";
+      throw new Error(`Kokoro audio failed for scene ${audio.scene_index}${detail}.`);
     }
     return {
       scene_id:scene.id,
@@ -374,10 +375,15 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             body:JSON.stringify({
               voice:env.KOKORO_VOICE || "af_heart",
               speed:Number(env.KOKORO_SPEED || 1),
-              channel_slug:"frameforge", topic_slug:id, scenes:missing, r2_credentials:creds
+              channel_slug:"frameforge", topic_slug:id, scenes:missing,
+              r2_credentials:{...creds,bucket_name:creds.bucket}
             })
           });
-          if (!result.success || !Array.isArray(result.audios)) throw new Error("Kokoro did not return successful scene audio.");
+          if (!Array.isArray(result.audios)) {
+            const keys = result && typeof result === "object" ? Object.keys(result).join(", ") : "";
+            const detail = typeof result?.error === "string" ? ` ${result.error}` : "";
+            throw new Error(`Kokoro response did not include an audios array${keys ? ` (response keys: ${keys})` : ""}.${detail}`);
+          }
           await saveAudioAssetsBatch(sql,id,result.audios,scenes);
           return { generated:result.audios.length };
         });
