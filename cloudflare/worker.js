@@ -4,6 +4,7 @@ import {
   buildGroqJsonRequest,
   buildSceneCodePrompt,
   buildScenePlanPrompt,
+  resolveSceneAudioDuration,
   scenePlanSchema,
   sceneCodeSchema
 } from "./prompts.js";
@@ -123,6 +124,9 @@ async function saveAsset(sql, { jobId, sceneId, assetType, url = null, storageKe
 async function loadAssets(sql, jobId) {
   const rows = await sql`SELECT scene_id,asset_type,url,storage_key,metadata FROM video_job_assets WHERE job_id=${jobId}`;
   return new Map(rows.map(row => [`${row.scene_id || ""}:${row.asset_type}`, row]));
+}
+function sceneAudioDuration(audio, transcript) {
+  return resolveSceneAudioDuration(audio?.metadata, transcript);
 }
 async function saveAudioAssetsBatch(sql, jobId, audios, scenes) {
   const records = audios.map(audio => {
@@ -253,8 +257,14 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           if (!raw.text.trim() || !raw.segments.length || !raw.words.length) {
             throw new Error("Whisper returned no usable timed words for this scene.");
           }
-          const transcript = { text:raw.text, words:raw.words, segments:raw.segments };
+          const duration = resolveSceneAudioDuration(null, { duration: raw.duration });
+          const transcript = { text:raw.text, words:raw.words, segments:raw.segments, duration };
           await saveAsset(sql, { jobId:id, sceneId:p.sceneId, assetType:"transcript", metadata:transcript });
+          if (duration) {
+            await sql`UPDATE video_job_assets
+              SET metadata=COALESCE(metadata,'{}'::jsonb)||${JSON.stringify({duration})}::jsonb
+              WHERE job_id=${id} AND scene_id=${p.sceneId} AND asset_type='audio'`;
+          }
           return { sceneId:p.sceneId, wordCount:transcript.words.length };
         });
         await notifyParent(env, p.parentWorkflowId, `transcript-${p.sceneId}`, { sceneId:p.sceneId, status:"completed" });
@@ -404,10 +414,10 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           const instances = scenesToGenerate.map(scene => {
             const audio = assets.get(`${scene.id}:audio`);
             const transcript = assets.get(`${scene.id}:transcript`)?.metadata;
-            const audioDuration = Number(audio?.metadata?.duration);
+            const audioDuration = sceneAudioDuration(audio, transcript);
             if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}; run Kokoro audio first.`);
-            if (!Number.isFinite(audioDuration) || audioDuration <= 0) {
-              throw new Error(`A valid audio duration is missing for ${scene.id}.`);
+            if (!audioDuration) {
+              throw new Error(`Audio duration could not be read from Kokoro metadata or Whisper timings for ${scene.id}.`);
             }
             if (!transcript || typeof transcript.text !== "string" || !transcript.text.trim()
               || !Array.isArray(transcript.segments) || !transcript.segments.length
@@ -454,9 +464,10 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         const audio = assets.get(`${scene.id}:audio`);
         const transcript = assets.get(`${scene.id}:transcript`)?.metadata || {};
         if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}.`);
+        const audioDuration = sceneAudioDuration(audio, transcript);
         return {
           ...scene,
-          audio:{url:audio.url,r2Key:audio.storage_key || null,duration:audio.metadata?.duration || null},
+          audio:{url:audio.url,r2Key:audio.storage_key || null,duration:audioDuration},
           transcript
         };
       });

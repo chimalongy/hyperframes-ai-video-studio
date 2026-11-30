@@ -4,6 +4,7 @@ import {
   buildGroqJsonRequest,
   buildSceneCodeBatchSchema,
   buildSceneCodePrompt,
+  resolveSceneAudioDuration,
   sceneCodeSchema
 } from "@/cloudflare/prompts.js";
 import { db } from "@/lib/db";
@@ -21,8 +22,8 @@ function getTimedScenes(scenes, assets) {
   return scenes.map(scene => {
     const audio = assets.get(`${scene.id}:audio`);
     const transcript = assets.get(`${scene.id}:transcript`)?.metadata;
-    const audioDuration = Number(audio?.metadata?.duration);
-    if (!audio?.url || !Number.isFinite(audioDuration) || audioDuration <= 0
+    const audioDuration = resolveSceneAudioDuration(audio?.metadata, transcript);
+    if (!audio?.url || !audioDuration
       || typeof transcript?.text !== "string" || !transcript.text.trim()
       || !Array.isArray(transcript.segments) || !transcript.segments.length
       || !Array.isArray(transcript.words) || !transcript.words.length) {
@@ -45,7 +46,7 @@ function getTimedScenes(scenes, assets) {
 }
 
 function validCodeInput(scene) {
-  return Boolean(scene?.timing && scene.timing.audioDuration > 0);
+  return Boolean(scene?.timing && Number.isFinite(scene.timing.audioDuration) && scene.timing.audioDuration > 0);
 }
 
 export async function GET(request, { params }) {

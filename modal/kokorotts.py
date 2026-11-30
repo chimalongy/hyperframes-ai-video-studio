@@ -423,12 +423,13 @@ def web():
 
                 public_url = upload_wav_to_r2(audio_bytes, r2_key, r2_credentials)
 
-                duration = 0.0
-                try:
-                    info = sf.info(io.BytesIO(audio_bytes))
-                    duration = round(info.duration, 2)
-                except Exception:
-                    pass
+                with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
+                    sample_rate = wav.getframerate()
+                    if sample_rate <= 0:
+                        raise ValueError("Generated WAV has an invalid sample rate.")
+                    duration = round(wav.getnframes() / sample_rate, 4)
+                    if duration <= 0:
+                        raise ValueError("Generated WAV has no measurable duration.")
 
                 results.append({
                     "scene_index": scene_idx,

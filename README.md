@@ -84,7 +84,7 @@ At the Studio's scene-planning controls, **Copy system prompt** copies the compl
 1. Next.js creates the Neon job record.
 2. Next.js reads the Groq key and model from Neon, then sends them with the job and application configuration to the public Cloudflare Worker endpoint.
 3. The Worker creates a durable Workflow instance using its `FRAMEFORGE_WORKFLOW` binding.
-4. The Workflow calls Groq to plan scenes, then generates narration with Kokoro and word/phrase timings with Whisper.
+4. The Workflow calls Groq to plan scenes, then generates narration with Kokoro and word/phrase timings with Whisper. Whisper's measured media duration is retained as a fallback if Kokoro omits duration metadata.
 5. After transcription, the Workflow calls Groq to generate scene code using measured audio durations and structured timing data.
 6. The Workflow submits scene data, Neon connection details and R2 credentials to the public Modal renderer endpoint.
 7. Modal renders each scene, uploads scene/final MP4s to R2, updates Neon and posts a completion callback to the Worker.

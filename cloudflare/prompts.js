@@ -26,6 +26,24 @@ export function buildGroqJsonRequest(prompt, schema, model) {
   };
 }
 
+export function resolveSceneAudioDuration(audioMetadata, transcript) {
+  const audioDuration = Number(audioMetadata?.duration);
+  if (Number.isFinite(audioDuration) && audioDuration > 0) return audioDuration;
+
+  const transcriptDuration = Number(transcript?.duration);
+  if (Number.isFinite(transcriptDuration) && transcriptDuration > 0) return transcriptDuration;
+
+  let latestEnd = 0;
+  for (const item of [
+    ...(Array.isArray(transcript?.words) ? transcript.words : []),
+    ...(Array.isArray(transcript?.segments) ? transcript.segments : [])
+  ]) {
+    const end = Number(item?.end);
+    if (Number.isFinite(end) && end > latestEnd) latestEnd = end;
+  }
+  return latestEnd || null;
+}
+
 export const scenePlanSchema = {
   type: "object",
   properties: {
