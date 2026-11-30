@@ -38,7 +38,7 @@ function Connector() {
   return <div aria-hidden="true" className="ml-[19px] h-6 border-l border-dashed border-indigo-300/20" />;
 }
 
-function FlowNode({ index, title, description, status, onOpen, onRetry, retrying, error, children }) {
+function FlowNode({ index, title, description, status, onOpen, onRetry, retrying, retryLabel, error, children }) {
   return (
     <div className="flex items-start gap-3 md:gap-4">
       <div className="mt-4 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#0b1020]">
@@ -57,7 +57,7 @@ function FlowNode({ index, title, description, status, onOpen, onRetry, retrying
           {onRetry && (
             <button type="button" disabled={!!retrying || status === "running"} onClick={onRetry} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.07] disabled:cursor-not-allowed disabled:opacity-40">
               {retrying ? <LoaderCircle size={13} className="animate-spin" /> : <RotateCcw size={13} />}
-              {retrying ? "Starting..." : "Retry stage"}
+              {retrying ? "Starting..." : retryLabel || "Retry stage"}
             </button>
           )}
         </div>
@@ -600,6 +600,8 @@ export default function PipelinePage() {
   const submissionStatus = stageStatus("modal_submission");
   const renderStatusOverall = stageStatus("modal_render");
   const finalStatus = stageStatus("finalize");
+  const canFinishSavedRender = job?.kind === "video" && job.status === "completed" &&
+    Boolean(job.result?.finalUrl) && finalStatus !== "completed";
   const canRetry = (key, status) => status === "failed" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
 
   async function startVideoProduction() {
@@ -848,7 +850,7 @@ export default function PipelinePage() {
                     <FlowNode
                       index={6}
                       title="Render scenes and assemble video"
-                      description={`${job.progress?.completedScenes ?? 0} of ${job.progress?.totalScenes ?? scenes.length} scenes rendered${job.progress?.currentScene ? ` · current: ${job.progress.currentScene}` : ""}`}
+                      description={`${job.progress?.completedScenes ?? 0} of ${job.progress?.totalScenes ?? scenes.length} scenes rendered${job.progress?.currentScene ? ` · current: ${job.progress.currentScene}` : ""}${job.stage ? ` · ${job.stage.replaceAll("_", " ")}` : ""}${job.progress?.percentage != null ? ` (${job.progress.percentage}%)` : ""}`}
                       status={renderStatusOverall}
                       onOpen={() => showStage("Modal rendering", "modal_render")}
                       error={pipeline.modal_render?.error}
@@ -863,7 +865,8 @@ export default function PipelinePage() {
                       status={finalStatus}
                       onOpen={showFinalVideo}
                       error={pipeline.finalize?.error}
-                      onRetry={canRetry("finalize", finalStatus) ? () => retry("finalize") : null}
+                      onRetry={canFinishSavedRender || canRetry("finalize", finalStatus) ? () => retry("finalize") : null}
+                      retryLabel={canFinishSavedRender ? "Finish saved render" : undefined}
                       retrying={retrying === "finalize"}
                     />
                   </>

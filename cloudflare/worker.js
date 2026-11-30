@@ -471,14 +471,26 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         await markStep(env, kind, id, "modal_render", "running", { label:"Waiting for Modal rendering and assembly" });
         let finalResult = submission?.completedResult || null;
         if (!finalResult?.finalUrl) {
-          const completedEvent = await step.waitForEvent("wait-for-modal-render", {
-            type:"modal-render-complete",
-            timeout:"55 minutes"
-          });
-          if (completedEvent.payload?.status !== "completed") {
-            throw new Error(completedEvent.payload?.error || "Modal rendering failed.");
+          let renderJobCompleted = false;
+          for (let attempt=0;attempt<130;attempt++) {
+            const renderJob = await step.do(`check-modal-render-${attempt}`, {
+              retries:{ limit:3, delay:"5 seconds", backoff:"exponential" }
+            }, async () => {
+              const rows = await sql`SELECT status,stage,result,error FROM video_jobs WHERE id=${id}`;
+              return rows[0] || null;
+            });
+            if (!renderJob) throw new Error(`Video job ${id} was not found while waiting for Modal.`);
+            if (renderJob.status === "failed") {
+              throw new Error(renderJob.error || `Modal rendering failed during ${renderJob.stage || "rendering"}.`);
+            }
+            if (renderJob.status === "completed") {
+              finalResult = renderJob.result;
+              renderJobCompleted = true;
+              break;
+            }
+            if (attempt < 129) await step.sleep(`wait-modal-render-${attempt}`, "30 seconds");
           }
-          finalResult = completedEvent.payload.result;
+          if (!renderJobCompleted) throw new Error("Modal render job did not finish within 65 minutes.");
         }
         if (!finalResult?.finalUrl) throw new Error("Modal did not return a final video URL.");
         await markStep(env, kind, id, "modal_render", "completed", {
