@@ -193,7 +193,7 @@ function PasteScenePlanForm({ onSave }) {
   );
 }
 
-function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, onSave }) {
+function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, rerenderOnSave = false, onSave }) {
   const sceneId = initialSceneId || scenes[0]?.id || "";
   const [json, setJson] = useState(() => {
     if (!bulk) {
@@ -266,6 +266,7 @@ function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, onSave }) {
           ? "Paste one JSON object keyed by every planned scene ID. Each value must contain non-empty html, css, javascript, and designNotes strings."
           : "Paste one JSON object with non-empty html, css, javascript, and designNotes fields."}
         {" "}Saving this output does not call Groq.
+        {rerenderOnSave && " Once every scene has code, the current render is stopped if necessary and rendering restarts with the saved code."}
       </p>
       <textarea
         value={json}
@@ -498,9 +499,11 @@ export default function PipelinePage() {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not save scene code.");
-    setNotice(payload.codes
-      ? `Manually saved code for ${Object.keys(payload.codes).length} scenes.`
-      : `Manually saved code for ${payload.sceneId}.`);
+    setNotice(data.rerenderQueued
+      ? `Manually saved code for ${data.sceneIds.length} scenes and restarted rendering with your replacement.`
+      : payload.codes
+        ? `Manually saved code for ${Object.keys(payload.codes).length} scenes.`
+        : `Manually saved code for ${payload.sceneId}.`);
     setModal(null);
     await refresh();
     setDetailRefresh(value => value + 1);
@@ -512,6 +515,7 @@ export default function PipelinePage() {
         scenes={scenes}
         initialSceneId={sceneId}
         bulk={!sceneId}
+        rerenderOnSave={job.kind === "video"}
         onSave={saveManualSceneCode}
       />
     ));
@@ -733,6 +737,9 @@ export default function PipelinePage() {
   const topCodeStatus = stageStatus("scene_code");
   const audioStatus = stageStatus("kokoro_audio");
   const transcriptStatusOverall = stageStatus("whisper_transcription");
+  const activeVideoWorkflow = ["running", "queued", "cancel_requested"].includes(job?.status);
+  const canManuallySaveCode = transcriptStatusOverall === "completed"
+    && (!activeVideoWorkflow || pipeline.scene_code?.status === "completed");
   const submissionStatus = stageStatus("modal_submission");
   const renderStatusOverall = stageStatus("modal_render");
   const finalStatus = stageStatus("finalize");
@@ -993,12 +1000,12 @@ export default function PipelinePage() {
                         </ActionButton>
                         <ActionButton
                           onClick={() => showPasteSceneCode()}
-                          disabled={transcriptStatusOverall !== "completed" || ["running", "queued", "cancel_requested"].includes(job.status)}
+                          disabled={!canManuallySaveCode}
                           icon={<ClipboardPaste size={13} />}
                         >
                           Paste all-scenes JSON
                         </ActionButton>
-                        <p className="basis-full text-[10px] leading-5 text-slate-500">The prompt includes measured narration duration and Whisper timings for every scene. Paste one JSON object keyed by scene ID. The API key is never copied.</p>
+                        <p className="basis-full text-[10px] leading-5 text-slate-500">The prompt includes measured narration duration and Whisper timings for every scene. Replacing completed scene code cancels any in-progress render and restarts it with your pasted code. The API key is never copied.</p>
                       </div>
                     </FlowNode>
                     <Connector />
@@ -1061,7 +1068,7 @@ export default function PipelinePage() {
                         const codeStatus = sceneCodeStatus(scene);
                         const sceneTranscriptStatus = transcriptStatus(scene, transcript);
                         const codeTimingReady = job.kind === "video" && sceneTranscriptStatus === "completed";
-                        const manualCodeAvailable = codeTimingReady && !["running", "queued", "cancel_requested"].includes(job.status);
+                        const manualCodeAvailable = codeTimingReady && canManuallySaveCode;
                         const codeError = pipeline[`scene_code_${scene.id}`]?.error;
                         const transcriptError = pipeline[`whisper_transcription_${scene.id}`]?.error;
                         const operationErrors = [
