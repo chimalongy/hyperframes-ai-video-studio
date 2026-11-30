@@ -229,12 +229,20 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const childKey = `whisper_transcription_${p.sceneId}`;
       try {
         await stepRun(step, env, "video", id, childKey, `Transcribe: ${p.sceneId}`, async () => {
-          const whisper = required(env.WHISPER_API_URL, "WHISPER_API_URL").replace(/\/$/, "");
-          const raw = await jsonRequest(`${whisper}/transcribe`, {
+          const whisper = required(env.WHISPER_API_URL, "WHISPER_API_URL")
+            .replace(/\/+$/, "")
+            .replace(/\/transcribe$/i, "");
+          const raw = await jsonRequest(whisper, {
             method:"POST",
             body:JSON.stringify({ url:p.audio.url, language:p.language || env.WHISPER_LANGUAGE || "en" })
           });
-          const transcript = { text:raw.text || "", words:raw.words || [], segments:raw.segments || [] };
+          if (!raw || typeof raw !== "object" || typeof raw.text !== "string" ||
+            !Array.isArray(raw.segments) || !Array.isArray(raw.words)) {
+            const detail = raw && typeof raw === "object" &&
+              typeof raw.error === "string" && raw.error.trim() ? ` ${raw.error.trim()}` : "";
+            throw new Error(`Whisper returned an incomplete transcript response.${detail}`);
+          }
+          const transcript = { text:raw.text, words:raw.words, segments:raw.segments };
           await saveAsset(sql, { jobId:id, sceneId:p.sceneId, assetType:"transcript", metadata:transcript });
           return { sceneId:p.sceneId, wordCount:transcript.words.length };
         });
