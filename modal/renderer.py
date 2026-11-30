@@ -480,17 +480,21 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
         _notify_workflow(payload, "completed", result=result)
         return result
     except Exception as error:
+        cancellation_requested = False
         try:
             with _db_connection(database_url) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """UPDATE video_jobs SET status = 'failed', stage = 'failed', error = %s,
-                           updated_at = NOW() WHERE id = %s""",
+                           updated_at = NOW()
+                           WHERE id = %s AND status NOT IN ('cancel_requested', 'cancelled')""",
                         (str(error)[:8000], job_id),
                     )
-        except Exception:
-            pass
-        _notify_workflow(payload, "failed", error=str(error)[:8000])
+                    cancellation_requested = cur.rowcount == 0
+        except Exception as persistence_error:
+            print(f"Could not persist renderer failure status: {str(persistence_error)[:500]}")
+        if not cancellation_requested:
+            _notify_workflow(payload, "failed", error=str(error)[:8000])
         raise
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -519,6 +523,8 @@ def api():
             payload = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="Request body must be valid JSON.")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
 
         job_id = str(payload.get("jobId") or "")
         scenes = payload.get("scenes")
@@ -561,6 +567,130 @@ def api():
             raise
         except Exception as error:
             raise HTTPException(status_code=500, detail=f"Could not submit render job: {error}")
+
+    @web.post("/cancel")
+    async def cancel_render(request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Request body must be valid JSON.")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+        job_id = str(payload.get("jobId") or "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", job_id):
+            raise HTTPException(status_code=400, detail="Invalid jobId.")
+
+        database_url = payload.get("database_url") or payload.get("databaseUrl")
+        if not database_url:
+            raise HTTPException(status_code=400, detail="database_url is required.")
+
+        try:
+            with _db_connection(database_url) as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(
+                        "SELECT status, modal_call_id, result FROM video_jobs WHERE id = %s FOR UPDATE",
+                        (job_id,),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        raise HTTPException(status_code=404, detail="Video job not found.")
+                    if row["status"] == "completed":
+                        return {"jobId": job_id, "status": "completed", "result": row["result"]}
+                    if row["status"] == "cancelled":
+                        return {"jobId": job_id, "status": "cancelled"}
+                    call_id = row["modal_call_id"]
+                    if not call_id:
+                        raise HTTPException(status_code=409, detail="No active Modal render call exists for this job.")
+                    if row["status"] != "cancel_requested":
+                        cur.execute(
+                            """UPDATE video_jobs
+                               SET status = 'cancel_requested', stage = 'modal_render', error = NULL,
+                                   pipeline = COALESCE(pipeline, '{}'::jsonb) || %s::jsonb,
+                                   updated_at = NOW()
+                               WHERE id = %s AND status <> 'completed'""",
+                            (
+                                json.dumps({"modal_render": {
+                                    "status": "running",
+                                    "label": "Cancelling Modal render",
+                                }}),
+                                job_id,
+                            ),
+                        )
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(status_code=500, detail=f"Could not prepare render cancellation: {error}")
+
+        try:
+            modal.FunctionCall.from_id(call_id).cancel(terminate_containers=True)
+        except Exception as error:
+            cancellation_still_pending = False
+            try:
+                with _db_connection(database_url) as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute("SELECT status, result FROM video_jobs WHERE id = %s", (job_id,))
+                        current = cur.fetchone()
+                        if current and current["status"] == "completed":
+                            return {"jobId": job_id, "status": "completed", "result": current["result"]}
+                        if current and current["status"] == "cancelled":
+                            return {"jobId": job_id, "status": "cancelled"}
+                        if current and current["status"] == "cancel_requested":
+                            cancellation_still_pending = True
+                        else:
+                            cur.execute(
+                                """UPDATE video_jobs
+                                   SET status = 'running',
+                                       pipeline = COALESCE(pipeline, '{}'::jsonb) || %s::jsonb,
+                                       updated_at = NOW()
+                                   WHERE id = %s AND status = 'cancel_requested'""",
+                                (
+                                    json.dumps({"modal_render": {
+                                        "status": "running",
+                                        "label": "Render scenes and assemble video",
+                                    }}),
+                                    job_id,
+                                ),
+                            )
+            except Exception as persistence_error:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Modal cancellation failed ({error}); could not restore job state ({persistence_error}).",
+                )
+            if cancellation_still_pending:
+                raise HTTPException(status_code=502, detail=f"Modal cancellation is still pending: {error}")
+            raise HTTPException(status_code=502, detail=f"Modal could not cancel the render: {error}")
+
+        try:
+            with _db_connection(database_url) as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute("SELECT status, result FROM video_jobs WHERE id = %s FOR UPDATE", (job_id,))
+                    current = cur.fetchone()
+                    if not current:
+                        raise HTTPException(status_code=404, detail="Video job not found.")
+                    if current["status"] == "completed":
+                        return {"jobId": job_id, "status": "completed", "result": current["result"]}
+                    cur.execute(
+                        """UPDATE video_jobs
+                           SET status = 'cancelled', stage = 'modal_render', error = NULL,
+                               modal_call_id = NULL,
+                               pipeline = COALESCE(pipeline, '{}'::jsonb) || %s::jsonb,
+                               updated_at = NOW()
+                           WHERE id = %s""",
+                        (
+                            json.dumps({"modal_render": {
+                                "status": "cancelled",
+                                "label": "Render cancelled by user",
+                            }}),
+                            job_id,
+                        ),
+                    )
+        except HTTPException:
+            raise
+        except Exception as error:
+            raise HTTPException(status_code=500, detail=f"Modal render was cancelled, but job state could not be saved: {error}")
+
+        return {"jobId": job_id, "status": "cancelled"}
 
 
     return web

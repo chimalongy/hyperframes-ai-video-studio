@@ -12,7 +12,7 @@ Service credentials and URLs are configured in the Next.js application's environ
 - No Modal custom API token is used.
 - Cloudflare's normal account authentication is still required to deploy the Worker and bind its Workflow.
 
-**Security trade-off:** the Worker start/status/callback endpoints, Modal render/status endpoints, and application Settings page/API are public and have no custom authentication. Anyone who can reach the application can replace the saved Groq settings; anyone who discovers the Worker or Modal URLs may submit jobs, send fake callbacks, or consume resources. The Groq key is never returned by the Settings API, but it is sent from Next.js to the Workflow over HTTPS when a generation starts. Do not publish service URLs or expose credentials to browser JavaScript. Add authentication before making this application publicly accessible.
+**Security trade-off:** the Worker start/status/callback endpoints, Modal render/status/cancel endpoints, and application Settings page/API are public and have no custom authentication. Anyone who can reach the application can replace the saved Groq settings; anyone who discovers the Worker or Modal URLs may submit or cancel jobs, send fake callbacks, or consume resources. The Groq key is never returned by the Settings API, but it is sent from Next.js to the Workflow over HTTPS when a generation starts. Do not publish service URLs or expose credentials to browser JavaScript. Add authentication before making this application publicly accessible.
 
 ## Environment variables
 

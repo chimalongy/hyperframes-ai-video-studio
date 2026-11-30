@@ -483,6 +483,9 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             if (renderJob.status === "failed") {
               throw new Error(renderJob.error || `Modal rendering failed during ${renderJob.stage || "rendering"}.`);
             }
+            if (renderJob.status === "cancelled") {
+              return { jobId:id, status:"cancelled" };
+            }
             if (renderJob.status === "completed") {
               finalResult = renderJob.result;
               renderJobCompleted = true;
@@ -512,6 +515,12 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       }
       return { jobId:id, status:"completed" };
     } catch (error) {
+      if (kind === "video") {
+        const current = await sql`SELECT status FROM video_jobs WHERE id=${id}`;
+        if (["cancel_requested","cancelled"].includes(current[0]?.status)) {
+          return { jobId:id, status:"cancelled" };
+        }
+      }
       const message = String(error.message || error);
       await markStep(env, kind, id, currentStage, "failed", { error:message });
       if (kind === "scene") await sql`UPDATE scene_generation_jobs SET status='failed',stage=${currentStage},error=${message},updated_at=NOW() WHERE id=${id}`;
@@ -526,6 +535,37 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") return response({ ok:true, service:"frameforge-cloudflare-workflows" });
     try {
+      if (request.method === "POST" && url.pathname === "/cancel-video") {
+        const body = await request.json();
+        const jobId = required(body.jobId, "jobId");
+        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config)) {
+          return response({ error:"Application database configuration was not supplied." }, 400);
+        }
+        const runtimeEnv = Object.assign({}, env, body.config);
+        const sql = database(runtimeEnv);
+        const rows = await sql`SELECT status,workflow_id FROM video_jobs WHERE id=${jobId}`;
+        if (!rows.length) return response({ error:"Video job not found." }, 404);
+        if (rows[0].status === "completed") {
+          return response({ jobId, status:"completed" }, 409);
+        }
+
+        const canceledPipeline = JSON.stringify({
+          modal_render:{ status:"cancelled", label:"Render cancelled by user", updatedAt:new Date().toISOString() }
+        });
+        if (rows[0].workflow_id) {
+          const instance = await env.FRAMEFORGE_WORKFLOW.get(rows[0].workflow_id);
+          const instanceStatus = await instance.status();
+          if (["queued","running","paused","waiting","waitingForPause"].includes(instanceStatus.status)) {
+            await instance.terminate();
+          } else if (instanceStatus.status === "unknown") {
+            throw new Error("Could not confirm the Cloudflare Workflow state while cancelling.");
+          }
+        }
+        await sql`UPDATE video_jobs SET status='cancelled',stage='modal_render',
+          error=NULL,pipeline=COALESCE(pipeline,'{}'::jsonb)||${canceledPipeline}::jsonb,updated_at=NOW()
+          WHERE id=${jobId} AND status<>'completed'`;
+        return response({ jobId, status:"cancelled" });
+      }
       if (request.method === "POST" && url.pathname === "/modal-callback") {
         const body = await request.json();
         const workflowId = required(body.workflowId, "workflowId");

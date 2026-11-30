@@ -18,8 +18,9 @@ function pretty(value) {
 
 function StatusIcon({ status, size = 18 }) {
   if (status === "completed") return <CheckCircle2 size={size} className="shrink-0 text-emerald-400" />;
-  if (status === "running") return <LoaderCircle size={size} className="shrink-0 animate-spin text-indigo-300" />;
+  if (status === "running" || status === "cancel_requested") return <LoaderCircle size={size} className="shrink-0 animate-spin text-indigo-300" />;
   if (status === "failed") return <XCircle size={size} className="shrink-0 text-red-400" />;
+  if (status === "cancelled") return <XCircle size={size} className="shrink-0 text-slate-400" />;
   return <Circle size={size} className="shrink-0 text-slate-600" />;
 }
 
@@ -30,15 +31,20 @@ function StatusPill({ status }) {
       ? "bg-red-400/10 text-red-300"
       : status === "running"
         ? "bg-indigo-400/10 text-indigo-200"
+        : status === "cancel_requested"
+          ? "bg-indigo-400/10 text-indigo-200"
+        : status === "cancelled"
+          ? "bg-slate-400/10 text-slate-300"
         : "bg-white/[.05] text-slate-500";
-  return <span className={`rounded-full px-2.5 py-1 text-[10px] uppercase tracking-wider ${styles}`}>{status || "pending"}</span>;
+  const label = status === "cancel_requested" ? "cancelling" : status || "pending";
+  return <span className={`rounded-full px-2.5 py-1 text-[10px] uppercase tracking-wider ${styles}`}>{label}</span>;
 }
 
 function Connector() {
   return <div aria-hidden="true" className="ml-[19px] h-6 border-l border-dashed border-indigo-300/20" />;
 }
 
-function FlowNode({ index, title, description, status, onOpen, onRetry, retrying, retryLabel, error, children }) {
+function FlowNode({ index, title, description, status, onOpen, onRetry, retrying, retryLabel, onCancel, cancelling, error, children }) {
   return (
     <div className="flex items-start gap-3 md:gap-4">
       <div className="mt-4 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#0b1020]">
@@ -58,6 +64,12 @@ function FlowNode({ index, title, description, status, onOpen, onRetry, retrying
             <button type="button" disabled={!!retrying || status === "running"} onClick={onRetry} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-slate-300 hover:border-indigo-300/30 hover:bg-indigo-400/[.07] disabled:cursor-not-allowed disabled:opacity-40">
               {retrying ? <LoaderCircle size={13} className="animate-spin" /> : <RotateCcw size={13} />}
               {retrying ? "Starting..." : retryLabel || "Retry stage"}
+            </button>
+          )}
+          {onCancel && (
+            <button type="button" disabled={!!cancelling} onClick={onCancel} className="flex items-center gap-1.5 rounded-lg border border-red-300/20 px-3 py-2 text-[10px] font-medium text-red-200 hover:border-red-300/40 hover:bg-red-400/[.07] disabled:cursor-not-allowed disabled:opacity-40">
+              {cancelling ? <LoaderCircle size={13} className="animate-spin" /> : <X size={13} />}
+              {cancelling ? "Cancelling..." : "Cancel render"}
             </button>
           )}
         </div>
@@ -240,6 +252,7 @@ export default function PipelinePage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [retrying, setRetrying] = useState("");
+  const [cancellingRender, setCancellingRender] = useState(false);
   const [copyingRequestSceneId, setCopyingRequestSceneId] = useState("");
   const [startingProduction, setStartingProduction] = useState(false);
   const [notice, setNotice] = useState("");
@@ -564,6 +577,27 @@ export default function PipelinePage() {
     }
   }
 
+  async function cancelRender() {
+    if (!job || job.kind !== "video") return;
+    setCancellingRender(true);
+    setNotice("");
+    setError("");
+    try {
+      const response = await fetch(`/api/jobs/${job.id}/cancel`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not cancel the render.");
+      setNotice(data.status === "completed"
+        ? "The render completed before it could be cancelled. Finish the saved render to complete the workflow."
+        : "Modal rendering cancelled. You can retry the render stage.");
+      await refresh();
+      setDetailRefresh(value => value + 1);
+    } catch (err) {
+      setError(err.message || "Could not cancel the render.");
+    } finally {
+      setCancellingRender(false);
+    }
+  }
+
   const planStatus = job?.kind === "scene"
     ? stageStatus("script_analysis")
     : scenes.length ? "completed" : "pending";
@@ -602,7 +636,7 @@ export default function PipelinePage() {
   const finalStatus = stageStatus("finalize");
   const canFinishSavedRender = job?.kind === "video" && job.status === "completed" &&
     Boolean(job.result?.finalUrl) && finalStatus !== "completed";
-  const canRetry = (key, status) => status === "failed" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
+  const canRetry = (key, status) => status === "failed" || status === "cancelled" || status === "completed" || (status === "pending" && job?.status === "failed" && job?.stage === key);
 
   async function startVideoProduction() {
     if (!job || job.kind !== "scene" || !allSceneCodeSaved) return;
@@ -855,6 +889,11 @@ export default function PipelinePage() {
                       onOpen={() => showStage("Modal rendering", "modal_render")}
                       error={pipeline.modal_render?.error}
                       onRetry={canRetry("modal_render", renderStatusOverall) ? () => retry("modal_render") : null}
+                      onCancel={renderStatusOverall === "running" &&
+                        ["running", "cancel_requested"].includes(job.status) && Boolean(job.modal_call_id)
+                        ? cancelRender
+                        : null}
+                      cancelling={cancellingRender}
                       retrying={retrying === "modal_render"}
                     />
                     <Connector />
