@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
-  Activity, AudioLines, CheckCircle2, Circle, Code2, FileText,
+  Activity, AudioLines, CheckCircle2, Circle, ClipboardPaste, Code2, Copy, FileText,
   Film, GitBranch, LoaderCircle, Play, RefreshCw, RotateCcw, X, XCircle
 } from "lucide-react";
 
@@ -120,6 +120,68 @@ function JsonOutput({ value }) {
   return <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-black/30 p-4 font-mono text-[11px] leading-5 text-slate-300">{pretty(value)}</pre>;
 }
 
+function PasteSceneCodeForm({ scenes, initialSceneId, onSave }) {
+  const [sceneId, setSceneId] = useState(initialSceneId || scenes[0]?.id || "");
+  const [json, setJson] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+
+  async function submit(event) {
+    event.preventDefault();
+    setFormError("");
+    let code;
+    try {
+      code = JSON.parse(json);
+    } catch {
+      setFormError("Enter valid JSON before saving.");
+      return;
+    }
+
+    const fields = ["html", "css", "javascript", "designNotes"];
+    if (!code || typeof code !== "object" || Array.isArray(code)
+      || fields.some(field => typeof code[field] !== "string" || !code[field].trim())) {
+      setFormError("JSON must include non-empty html, css, javascript, and designNotes strings.");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      await onSave(sceneId, code);
+    } catch (error) {
+      setFormError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <label className="block space-y-2 text-xs text-slate-400">
+        <span>Scene</span>
+        <select value={sceneId} onChange={event => setSceneId(event.target.value)} className="w-full rounded-lg border border-white/10 bg-[#090d17] px-3 py-2 text-sm text-slate-200">
+          {scenes.map(scene => <option key={scene.id} value={scene.id}>{scene.title || scene.id} ({scene.id})</option>)}
+        </select>
+      </label>
+      <p className="text-xs leading-5 text-slate-500">Paste one JSON object with non-empty html, css, javascript, and designNotes fields. Saving this output does not call Groq.</p>
+      <textarea
+        value={json}
+        onChange={event => setJson(event.target.value)}
+        rows={14}
+        spellCheck="false"
+        placeholder={'{\n  "html": "...",\n  "css": "...",\n  "javascript": "...",\n  "designNotes": "..."\n}'}
+        className="w-full resize-y rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs leading-5 text-slate-200 outline-none focus:border-indigo-300/40"
+      />
+      {formError && <p role="alert" className="rounded-lg border border-red-300/15 bg-red-400/[.05] p-3 text-xs leading-5 text-red-200">{formError}</p>}
+      <div className="flex justify-end">
+        <button type="submit" disabled={!sceneId || saving} className="inline-flex items-center gap-2 rounded-lg bg-indigo-400/15 px-4 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-400/20 disabled:cursor-not-allowed disabled:opacity-40">
+          {saving && <LoaderCircle size={14} className="animate-spin" />}
+          {saving ? "Saving..." : "Save scene code"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function ErrorDetails({ error }) {
   if (!error) return null;
   const message = String(error);
@@ -140,6 +202,8 @@ export default function PipelinePage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [retrying, setRetrying] = useState("");
+  const [sceneToolSceneId, setSceneToolSceneId] = useState("");
+  const [copyingRequestSceneId, setCopyingRequestSceneId] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [modal, setModal] = useState(null);
@@ -156,6 +220,9 @@ export default function PipelinePage() {
     }
     return Array.isArray(job.scenes) ? job.scenes : [];
   }, [job]);
+  const selectedCodeSceneId = scenes.some(scene => scene.id === sceneToolSceneId)
+    ? sceneToolSceneId
+    : scenes[0]?.id || "";
   const assetByScene = useMemo(() => new Map(assets.map(asset => [`${asset.scene_id || ""}:${asset.asset_type}`, asset])), [assets]);
 
   const refresh = useCallback(async () => {
@@ -249,6 +316,49 @@ export default function PipelinePage() {
 
   function showModal(title, content) {
     setModal({ title, content });
+  }
+
+  async function copyGroqRequest(sceneId) {
+    if (!job || !sceneId) return;
+    setCopyingRequestSceneId(sceneId);
+    setNotice("");
+    setError("");
+    try {
+      const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code?sceneId=${encodeURIComponent(sceneId)}`, { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not build the Groq request.");
+      await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
+      setNotice(`Groq request body copied for ${sceneId}. The API key is not included.`);
+    } catch (error) {
+      setError(error.message || "Could not copy the Groq request.");
+    } finally {
+      setCopyingRequestSceneId("");
+    }
+  }
+
+  async function saveManualSceneCode(sceneId, code) {
+    if (!job) throw new Error("Select a scene generation job first.");
+    const response = await fetch(`/api/generate/${encodeURIComponent(job.id)}/scene-code`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sceneId, code })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not save scene code.");
+    setNotice(`Manually saved code for ${sceneId}.`);
+    setModal(null);
+    await refresh();
+    setDetailRefresh(value => value + 1);
+  }
+
+  function showPasteSceneCode() {
+    showModal("Paste scene code JSON", (
+      <PasteSceneCodeForm
+        scenes={scenes}
+        initialSceneId={selectedCodeSceneId}
+        onSave={saveManualSceneCode}
+      />
+    ));
   }
 
   function showScript() {
@@ -517,7 +627,39 @@ export default function PipelinePage() {
                       error={pipeline.scene_code?.error}
                       onRetry={canRetry("scene_code", topCodeStatus) ? () => retry("scene_code") : null}
                       retrying={retrying === "scene_code"}
-                    />
+                    >
+                      {scenes.length > 0 && (
+                        <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-white/[.07] pt-4">
+                          <label className="min-w-[220px] flex-1 space-y-1.5 text-[10px] text-slate-500">
+                            <span>Scene for prompt or manual output</span>
+                            <select
+                              value={selectedCodeSceneId}
+                              onChange={event => setSceneToolSceneId(event.target.value)}
+                              className="w-full rounded-lg border border-white/10 bg-[#090d17] px-3 py-2 text-xs text-slate-200"
+                            >
+                              {scenes.map(scene => <option key={scene.id} value={scene.id}>{scene.title || scene.id} ({scene.id})</option>)}
+                            </select>
+                          </label>
+                          <ActionButton
+                            onClick={() => copyGroqRequest(selectedCodeSceneId)}
+                            disabled={!selectedCodeSceneId || !!copyingRequestSceneId}
+                            icon={copyingRequestSceneId === selectedCodeSceneId
+                              ? <LoaderCircle size={13} className="animate-spin" />
+                              : <Copy size={13} />}
+                          >
+                            {copyingRequestSceneId === selectedCodeSceneId ? "Copying..." : "Copy Groq request"}
+                          </ActionButton>
+                          <ActionButton
+                            onClick={showPasteSceneCode}
+                            disabled={!selectedCodeSceneId}
+                            icon={<ClipboardPaste size={13} />}
+                          >
+                            Paste JSON
+                          </ActionButton>
+                          <p className="basis-full text-[10px] leading-5 text-slate-500">The copied request includes the scene prompt, schema, model, and generation parameters, but never the API key.</p>
+                        </div>
+                      )}
+                    </FlowNode>
                     <Connector />
                   </>
                 ) : (

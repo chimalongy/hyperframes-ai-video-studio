@@ -1,3 +1,23 @@
+export const sceneCodeSchema = {
+  type: "object",
+  properties: {
+    html: { type: "string" },
+    css: { type: "string" },
+    javascript: { type: "string" },
+    designNotes: { type: "string" }
+  },
+  required: ["html", "css", "javascript", "designNotes"]
+};
+
+export function buildGroqJsonRequest(prompt, schema, model) {
+  return {
+    model: model || "llama-3.3-70b-versatile",
+    messages: [{ role: "user", content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}` }],
+    response_format: { type: "json_object" },
+    temperature: 0.7
+  };
+}
+
 export function buildScenePlanPrompt(script, settings) {
   return `
 You are a senior motion-graphics director and visual storyteller.

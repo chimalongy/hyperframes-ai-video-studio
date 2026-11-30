@@ -1,6 +1,11 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
 import { neon } from "@neondatabase/serverless";
-import { buildScenePlanPrompt, buildSceneCodePrompt } from "./prompts.js";
+import {
+  buildGroqJsonRequest,
+  buildSceneCodePrompt,
+  buildScenePlanPrompt,
+  sceneCodeSchema
+} from "./prompts.js";
 
 const STAGE_ORDER = {
   scene: ["script_analysis", "scene_code"],
@@ -52,7 +57,6 @@ async function jsonRequest(url, options = {}) {
   return data;
 }
 async function groqJson(apiKey, prompt, schema, model) {
-  const modelName = model || "llama-3.3-70b-versatile";
   let result;
   try {
     result = await jsonRequest(
@@ -60,12 +64,7 @@ async function groqJson(apiKey, prompt, schema, model) {
       {
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model: modelName,
-          messages: [{ role: "user", content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}` }],
-          response_format: { type: "json_object" },
-          temperature: 0.7
-        })
+        body: JSON.stringify(buildGroqJsonRequest(prompt, schema, model))
       }
     );
   } catch (error) {
@@ -123,10 +122,6 @@ const planSchema = {
   },
   required: ["videoTitle","creativeDirection","scenes"]
 };
-const codeSchema = { type: "object", properties: {
-  html: { type: "string" }, css: { type: "string" }, javascript: { type: "string" }, designNotes: { type: "string" }
-}, required: ["html","css","javascript","designNotes"] };
-
 async function saveAsset(sql, { jobId, sceneId, assetType, url = null, storageKey = null, metadata = {} }) {
   const updated = await sql`UPDATE video_job_assets SET url=${url},storage_key=${storageKey},metadata=${JSON.stringify(metadata)}::jsonb
     WHERE job_id=${jobId} AND scene_id IS NOT DISTINCT FROM ${sceneId} AND asset_type=${assetType} RETURNING id`;
@@ -209,7 +204,7 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             creativeDirection: p.creativeDirection || "",
             previousSceneTitles: p.previousSceneTitles || []
           });
-          const code = await groqJson(apiKey, prompt, codeSchema, env.GROQ_MODEL);
+          const code = await groqJson(apiKey, prompt, sceneCodeSchema, env.GROQ_MODEL);
           if (!["html","css","javascript","designNotes"].every(key => typeof code[key] === "string" && code[key].trim())) {
             throw new Error(`Groq returned incomplete code for ${p.scene.title}.`);
           }
