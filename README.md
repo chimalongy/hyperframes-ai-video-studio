@@ -38,7 +38,7 @@ When hosted, these variables must be added to the Next.js application's hosting 
 
 ## Database setup
 
-Run `db/schema.sql` against the Neon database before starting the application. The schema extends the existing job/asset tables for Workflow IDs and pipeline progress and creates the `app_settings` table used by the Settings page; it does not introduce a separate queue database.
+Run `db/schema.sql` against the Neon database before starting the application, including when upgrading an existing deployment. It creates the `posts` table, associates scene and video jobs with their Post, and backfills existing job chains (including standalone jobs) into Posts. The migration is safe to rerun. The schema also extends the job/asset tables for Workflow IDs and pipeline progress and creates the `app_settings` table used by the Settings page; it does not introduce a separate queue database.
 
 ## Deploy Cloudflare Workflows
 
@@ -75,13 +75,13 @@ npm install
 npm run dev
 ```
 
-The Studio submits jobs to `/api/generate` and `/api/jobs`. The Pipeline page at `/pipeline` displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
+The Studio lists saved Posts and creates new ones with a title and script. Creating a Post stores both in Neon and starts scene planning. Opening a Post scopes the Execution pipeline to its complete history; the pipeline displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
 
 In the Execution pipeline's **Prepared scene plan** step, **Copy system prompt** copies the complete Groq JSON request (prompt, schema, model, and generation parameters; no API key). **Paste scene plans** accepts the plan JSON; saving it clears stale media and restarts production from narration with the revised scenes.
 
 ## Runtime flow
 
-1. Next.js creates the Neon job record.
+1. Next.js creates a Post and its scene-planning job in Neon, linked by `post_id`.
 2. Next.js reads the Groq key and model from Neon, then sends them with the job and application configuration to the public Cloudflare Worker endpoint.
 3. The Worker creates a durable Workflow instance using its `FRAMEFORGE_WORKFLOW` binding.
 4. The Workflow calls Groq to plan scenes, then generates narration with Kokoro and word/phrase timings with Whisper. Whisper's measured media duration is retained as a fallback if Kokoro omits duration metadata.

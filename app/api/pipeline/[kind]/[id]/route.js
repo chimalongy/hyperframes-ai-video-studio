@@ -13,11 +13,15 @@ export async function GET(_request, { params }) {
 
     const sql = db();
     const rows = kind === "scene"
-      ? await sql`SELECT id,script,status,stage,pipeline,workflow_id,result,pipeline_data,error,created_at,updated_at
-          FROM scene_generation_jobs WHERE id=${id}`
-      : await sql`SELECT id,script,status,stage,progress,pipeline,workflow_id,video_title AS title,
-          modal_call_id,settings,scenes,result,error,created_at,updated_at
-          FROM video_jobs WHERE id=${id}`;
+      ? await sql`SELECT job.id,job.script,job.status,job.stage,job.pipeline,job.workflow_id,job.result,
+          job.pipeline_data,job.post_id,post.title AS post_title,job.error,job.created_at,job.updated_at
+          FROM scene_generation_jobs AS job LEFT JOIN posts AS post ON post.id=job.post_id
+          WHERE job.id=${id}`
+      : await sql`SELECT job.id,job.script,job.status,job.stage,job.progress,job.pipeline,job.workflow_id,
+          job.video_title AS title,job.modal_call_id,job.settings,job.scenes,job.result,job.post_id,
+          post.title AS post_title,job.error,job.created_at,job.updated_at
+          FROM video_jobs AS job LEFT JOIN posts AS post ON post.id=job.post_id
+          WHERE job.id=${id}`;
     if (!rows.length) return NextResponse.json({ error: "Pipeline job not found." }, { status: 404 });
 
     const assets = kind === "video"

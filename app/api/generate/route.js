@@ -4,27 +4,29 @@ import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
 import { getGroqSettings } from "@/lib/groq-settings";
 import { normalizeScenePlan } from "@/lib/scene-plan";
+import { normalizeVideoSettings } from "@/lib/video-settings";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
-
-function normalizeSettings(input = {}) {
-  return {
-    width:Number(input.width) === 1920 ? 1920 : 1080,
-    height:Number(input.height) === 1080 ? 1080 : 1920,
-    fps:[24,30,60].includes(Number(input.fps)) ? Number(input.fps) : 30,
-    sceneSeconds:Math.min(12,Math.max(3,Number(input.sceneSeconds)||7)),
-    style:String(input.style || "Dark premium technology documentary.")
-  };
-}
 
 export async function POST(request) {
   let jobId;
   try {
     const body = await request.json();
-    const script = typeof body.script === "string" ? body.script : "";
+    let script = typeof body.script === "string" ? body.script : "";
+    let postId = null;
+    let settings = normalizeVideoSettings(body.settings);
+    if (body.postId !== undefined) {
+      if (typeof body.postId !== "string") {
+        return NextResponse.json({ error:"Post ID must be a string." }, { status:400 });
+      }
+      const posts = await db()`SELECT id,script,settings FROM posts WHERE id=${body.postId}`;
+      if (!posts.length) return NextResponse.json({ error:"Post not found." }, { status:404 });
+      postId = posts[0].id;
+      script = posts[0].script;
+      settings = normalizeVideoSettings(posts[0].settings);
+    }
     if (script.trim().length < 80) return NextResponse.json({ error:"Paste a script with at least 80 characters." }, { status:400 });
-    const settings = normalizeSettings(body.settings);
 
     if (body.plan !== undefined) {
       let plan;
@@ -47,17 +49,17 @@ export async function POST(request) {
       };
       const pipelineData = { settings, plan, scenes: plan.scenes, sceneCode: {} };
       await db()`INSERT INTO scene_generation_jobs
-        (id,status,stage,script,result,pipeline,pipeline_data)
+        (id,status,stage,script,result,pipeline,pipeline_data,post_id)
         VALUES (${jobId},'completed','completed',${script},${JSON.stringify(result)}::jsonb,
-          ${JSON.stringify(pipeline)}::jsonb,${JSON.stringify(pipelineData)}::jsonb)`;
+          ${JSON.stringify(pipeline)}::jsonb,${JSON.stringify(pipelineData)}::jsonb,${postId})`;
       return NextResponse.json({ jobId, status:"completed", result, manual:true }, { status:201 });
     }
 
     if (!(await getGroqSettings()).apiKey) return NextResponse.json({ error:"GROQ_API_KEY is not configured. Save it in the Settings page." }, { status:400 });
     jobId = crypto.randomUUID();
-    await db()`INSERT INTO scene_generation_jobs (id,status,stage,script,pipeline,pipeline_data)
-      VALUES (${jobId},'queued','queued',${script},'{}'::jsonb,${JSON.stringify({settings})}::jsonb)`;
-    const started = await startCloudflareWorkflow("/start-scene", { jobId, settings });
+    await db()`INSERT INTO scene_generation_jobs (id,status,stage,script,pipeline,pipeline_data,post_id)
+      VALUES (${jobId},'queued','queued',${script},'{}'::jsonb,${JSON.stringify({settings})}::jsonb,${postId})`;
+    const started = await startCloudflareWorkflow("/start-scene", { jobId, settings, postId });
     return NextResponse.json({ jobId, workflowId:started.workflowId, status:"queued" }, { status:202 });
   } catch (error) {
     if (jobId) {

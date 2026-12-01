@@ -57,3 +57,73 @@ CREATE TABLE IF NOT EXISTS app_settings (
   groq_model TEXT NOT NULL DEFAULT 'llama-3.3-70b-versatile',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS posts (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  script TEXT NOT NULL,
+  settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE scene_generation_jobs
+  ADD COLUMN IF NOT EXISTS post_id TEXT REFERENCES posts(id) ON DELETE SET NULL;
+ALTER TABLE video_jobs
+  ADD COLUMN IF NOT EXISTS post_id TEXT REFERENCES posts(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS scene_generation_jobs_post_idx
+  ON scene_generation_jobs(post_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS video_jobs_post_idx
+  ON video_jobs(post_id, created_at DESC);
+
+INSERT INTO posts (id, title, script, settings, created_at, updated_at)
+SELECT
+  'legacy-scene-' || scene.id,
+  COALESCE(scene.result->>'videoTitle', scene.pipeline_data->'plan'->>'videoTitle', 'Untitled post'),
+  COALESCE(scene.script, ''),
+  COALESCE(scene.result->'settings', scene.pipeline_data->'settings', '{}'::jsonb),
+  scene.created_at,
+  scene.updated_at
+FROM scene_generation_jobs AS scene
+WHERE scene.post_id IS NULL
+ON CONFLICT (id) DO NOTHING;
+
+UPDATE scene_generation_jobs AS scene
+SET post_id = 'legacy-scene-' || scene.id
+WHERE scene.post_id IS NULL
+  AND EXISTS (SELECT 1 FROM posts WHERE id = 'legacy-scene-' || scene.id);
+
+UPDATE video_jobs AS video
+SET post_id = (
+  SELECT scene.post_id
+  FROM scene_generation_jobs AS scene
+  WHERE scene.pipeline_data->>'videoJobId' = video.id
+    AND scene.post_id IS NOT NULL
+  ORDER BY scene.created_at DESC
+  LIMIT 1
+)
+WHERE video.post_id IS NULL
+  AND EXISTS (
+    SELECT 1
+    FROM scene_generation_jobs AS scene
+    WHERE scene.pipeline_data->>'videoJobId' = video.id
+      AND scene.post_id IS NOT NULL
+  );
+
+INSERT INTO posts (id, title, script, settings, created_at, updated_at)
+SELECT
+  'legacy-video-' || video.id,
+  COALESCE(video.video_title, 'Untitled post'),
+  video.script,
+  COALESCE(video.settings, '{}'::jsonb),
+  video.created_at,
+  video.updated_at
+FROM video_jobs AS video
+WHERE video.post_id IS NULL
+ON CONFLICT (id) DO NOTHING;
+
+UPDATE video_jobs AS video
+SET post_id = 'legacy-video-' || video.id
+WHERE video.post_id IS NULL
+  AND EXISTS (SELECT 1 FROM posts WHERE id = 'legacy-video-' || video.id);

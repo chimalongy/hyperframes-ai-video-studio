@@ -301,6 +301,7 @@ function ErrorDetails({ error }) {
 
 export default function PipelinePage() {
   const [jobs, setJobs] = useState([]);
+  const [postFilter, setPostFilter] = useState("");
   const [selected, setSelected] = useState("");
   const [detail, setDetail] = useState(null);
   const [listLoading, setListLoading] = useState(true);
@@ -316,7 +317,12 @@ export default function PipelinePage() {
   const [modal, setModal] = useState(null);
   const [detailRefresh, setDetailRefresh] = useState(0);
 
-  const active = jobs.find(job => `${job.kind}:${job.id}` === selected) || jobs[0] || null;
+  const visibleJobs = useMemo(
+    () => postFilter ? jobs.filter(item => item.post_id === postFilter) : jobs,
+    [jobs, postFilter]
+  );
+  const defaultJob = visibleJobs.find(item => item.kind === "scene") || visibleJobs[0] || null;
+  const active = visibleJobs.find(item => `${item.kind}:${item.id}` === selected) || defaultJob;
   const job = detail?.job || null;
   const assets = detail?.assets || [];
   const pipeline = job?.pipeline || {};
@@ -331,20 +337,27 @@ export default function PipelinePage() {
 
   const refresh = useCallback(async () => {
     try {
-      const response = await fetch("/api/pipeline", { cache: "no-store" });
+      const query = postFilter ? `?postId=${encodeURIComponent(postFilter)}` : "";
+      const response = await fetch(`/api/pipeline${query}`, { cache: "no-store" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not load pipeline.");
       const nextJobs = data.jobs || [];
       setJobs(nextJobs);
-      setSelected(current => current && nextJobs.some(item => `${item.kind}:${item.id}` === current)
+      const filteredJobs = postFilter ? nextJobs.filter(item => item.post_id === postFilter) : nextJobs;
+      const preferredJob = filteredJobs.find(item => item.kind === "scene") || filteredJobs[0];
+      setSelected(current => current && filteredJobs.some(item => `${item.kind}:${item.id}` === current)
         ? current
-        : nextJobs[0] ? `${nextJobs[0].kind}:${nextJobs[0].id}` : "");
+        : preferredJob ? `${preferredJob.kind}:${preferredJob.id}` : "");
       setError("");
     } catch (err) {
       setError(err.message);
     } finally {
       setListLoading(false);
     }
+  }, [postFilter]);
+
+  useEffect(() => {
+    setPostFilter(new URLSearchParams(window.location.search).get("postId") || "");
   }, []);
 
   useEffect(() => {
@@ -713,7 +726,7 @@ export default function PipelinePage() {
     : scenes.length ? "completed" : "pending";
   const linkedVideoJobId = job?.kind === "scene" ? job.pipeline_data?.videoJobId : null;
   const linkedVideoJob = linkedVideoJobId
-    ? jobs.find(item => item.kind === "video" && item.id === linkedVideoJobId)
+    ? visibleJobs.find(item => item.kind === "video" && item.id === linkedVideoJobId)
     : null;
   function linkedStageStatus(key) {
     const saved = linkedVideoJob?.pipeline?.[key]?.status;
@@ -789,8 +802,13 @@ export default function PipelinePage() {
 
       <section className="mb-7">
         <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[.18em] text-indigo-300"><GitBranch size={14} /> Workflow map</div>
-        <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">Execution pipeline</h1>
-        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Follow an execution from its script through scene planning, per-scene work, and final video. Select a step or scene action to inspect its saved output.</p>
+        <h1 className="text-3xl font-semibold tracking-tight md:text-4xl">{postFilter ? active?.post_title || "Post workflow" : "Execution pipeline"}</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">
+          {postFilter
+            ? "This Post contains its script, scene plan, narration, timed scene code, render progress, and final video."
+            : "Follow an execution from its script through scene planning, per-scene work, and final video. Select a step or scene action to inspect its saved output."}
+        </p>
+        {postFilter && <Link href="/" className="mt-3 inline-flex text-xs text-indigo-300 hover:text-indigo-200">← All Posts</Link>}
       </section>
 
       {notice && <div className="mb-4 rounded-xl border border-emerald-300/20 bg-emerald-400/[.07] p-3 text-sm text-emerald-200">{notice}</div>}
@@ -803,10 +821,10 @@ export default function PipelinePage() {
             <button type="button" onClick={refresh} className="rounded-lg p-2 text-slate-400 hover:bg-white/[.06]" title="Refresh executions"><RefreshCw size={15} /></button>
           </div>
           {listLoading ? <div className="flex items-center gap-2 p-5 text-sm text-slate-500"><LoaderCircle size={16} className="animate-spin" /> Loading executions...</div> :
-            jobs.length === 0 ? <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">No executions yet. Generate scenes in Studio to start.</div> :
-              <div className="space-y-2">{jobs.map(item => {
+            visibleJobs.length === 0 ? <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-slate-500">{postFilter ? "No workflow stages have been created for this Post yet." : "No executions yet. Create a Post in Studio to start."}</div> :
+              <div className="space-y-2">{visibleJobs.map(item => {
                 const key = `${item.kind}:${item.id}`;
-                const isSelected = (selected || `${jobs[0]?.kind}:${jobs[0]?.id}`) === key;
+                const isSelected = (selected || `${defaultJob?.kind}:${defaultJob?.id}`) === key;
                 return (
                   <button key={key} type="button" onClick={() => setSelected(key)} className={`w-full rounded-xl border p-3 text-left transition ${isSelected ? "border-indigo-300/30 bg-indigo-400/[.09]" : "border-white/[.07] bg-black/10 hover:bg-white/[.035]"}`}>
                     <div className="mb-1 flex items-center justify-between gap-2">
@@ -833,6 +851,7 @@ export default function PipelinePage() {
               <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{job.kind === "scene" ? "Scene generation" : "Video production"}</div>
+                  {job.post_title && <p className="mb-1 text-xs text-indigo-200">Post · {job.post_title}</p>}
                   <h2 className="break-all text-lg font-semibold">{job.title || job.result?.videoTitle || job.id}</h2>
                   <p className="mt-1 font-mono text-[10px] text-slate-500">{job.id} · Updated {time(job.updated_at)}</p>
                 </div>

@@ -16,6 +16,7 @@ export async function POST(request) {
   let id;
   let sourceJobId;
   let sourceJob;
+  let postId = null;
   let restartingExisting = false;
   try {
     const body = await request.json();
@@ -24,17 +25,27 @@ export async function POST(request) {
     let scenes = body.scenes;
     let settings = body.settings || {};
     let creativeDirection = body.creativeDirection || "";
+    if (body.postId !== undefined) {
+      if (typeof body.postId !== "string") {
+        return NextResponse.json({ error:"Post ID must be a string." }, { status:400 });
+      }
+      postId = body.postId;
+    }
 
     if (body.sceneGenerationJobId) {
       if (typeof body.sceneGenerationJobId !== "string") {
         return NextResponse.json({ error:"Scene generation job ID must be a string." }, { status:400 });
       }
       sourceJobId = body.sceneGenerationJobId;
-      const sourceRows = await db()`SELECT id,script,result,pipeline,pipeline_data
+      const sourceRows = await db()`SELECT id,script,result,pipeline,pipeline_data,post_id
         FROM scene_generation_jobs WHERE id=${sourceJobId}`;
       if (!sourceRows.length) return NextResponse.json({ error:"Scene generation job not found." }, { status:404 });
 
       sourceJob = sourceRows[0];
+      if (postId && sourceJob.post_id && postId !== sourceJob.post_id) {
+        return NextResponse.json({ error:"The scene job belongs to a different Post." }, { status:400 });
+      }
+      postId = sourceJob.post_id || postId;
       const existingVideoId = sourceJob.pipeline_data?.videoJobId;
       if (existingVideoId) {
         const existingRows = await db()`SELECT id,status,workflow_id,pipeline FROM video_jobs WHERE id=${existingVideoId}`;
@@ -74,6 +85,10 @@ export async function POST(request) {
       creativeDirection = plan.creativeDirection || sourceJob.result?.creativeDirection || creativeDirection;
     }
 
+    if (postId) {
+      const postRows = await db()`SELECT id FROM posts WHERE id=${postId}`;
+      if (!postRows.length) return NextResponse.json({ error:"Post not found." }, { status:404 });
+    }
     if (!script || !Array.isArray(scenes) || !scenes.length) {
       return NextResponse.json({ error:"Script and scenes are required." }, { status:400 });
     }
@@ -88,19 +103,20 @@ export async function POST(request) {
       await db()`UPDATE video_jobs SET status='queued',stage='queued',error=NULL,
         progress='{}'::jsonb,pipeline='{}'::jsonb,result=NULL,modal_call_id=NULL,workflow_id=NULL,
         video_title=${videoTitle},script=${script},settings=${JSON.stringify(settings)}::jsonb,
-        scenes=${JSON.stringify(scenes)}::jsonb,updated_at=NOW() WHERE id=${id}`;
+        scenes=${JSON.stringify(scenes)}::jsonb,post_id=${postId},updated_at=NOW() WHERE id=${id}`;
     } else {
-      await db()`INSERT INTO video_jobs (id,status,stage,video_title,script,settings,scenes,pipeline)
+      await db()`INSERT INTO video_jobs (id,status,stage,video_title,script,settings,scenes,pipeline,post_id)
         VALUES (${id},'queued','queued',${videoTitle},${script},
-        ${JSON.stringify(settings)}::jsonb,${JSON.stringify(scenes)}::jsonb,'{}'::jsonb)`;
+        ${JSON.stringify(settings)}::jsonb,${JSON.stringify(scenes)}::jsonb,'{}'::jsonb,${postId})`;
     }
     if (sourceJobId) {
       await db()`UPDATE scene_generation_jobs
         SET pipeline_data=COALESCE(pipeline_data,'{}'::jsonb)||${JSON.stringify({videoJobId:id})}::jsonb,
+          post_id=COALESCE(post_id,${postId}),
           updated_at=NOW()
         WHERE id=${sourceJobId}`;
     }
-    const started = await startCloudflareWorkflow("/start-video", { jobId:id });
+    const started = await startCloudflareWorkflow("/start-video", { jobId:id, postId });
     return NextResponse.json({ jobId:id, workflowId:started.workflowId, status:"queued" }, { status:202 });
   } catch (error) {
     if (id) {
