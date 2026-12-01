@@ -62,10 +62,10 @@ export async function DELETE(_request, { params }) {
     }
 
     const sql = db();
-    const posts = await sql()`SELECT id,deleting_at FROM posts WHERE id=${id}`;
+    const posts = await sql`SELECT id,deleting_at FROM posts WHERE id=${id}`;
     if (!posts.length) return NextResponse.json({ error: "Post not found." }, { status: 404 });
     if (!posts[0].deleting_at) {
-      const locked = await sql()`UPDATE posts SET deleting_at=NOW(),updated_at=NOW()
+      const locked = await sql`UPDATE posts SET deleting_at=NOW(),updated_at=NOW()
         WHERE id=${id} AND deleting_at IS NULL RETURNING id`;
       if (!locked.length) {
         return NextResponse.json({ error: "This Post is already being deleted. Retry in a moment." }, { status: 409 });
@@ -73,8 +73,8 @@ export async function DELETE(_request, { params }) {
     }
 
     const [sceneJobs, videoJobs] = await Promise.all([
-      sql()`SELECT id,status FROM scene_generation_jobs WHERE post_id=${id}`,
-      sql()`SELECT id,status,modal_call_id FROM video_jobs WHERE post_id=${id}`
+      sql`SELECT id,status FROM scene_generation_jobs WHERE post_id=${id}`,
+      sql`SELECT id,status,modal_call_id FROM video_jobs WHERE post_id=${id}`
     ]);
 
     const databaseUrl = process.env.DATABASE_URL;
@@ -115,10 +115,10 @@ export async function DELETE(_request, { params }) {
       }
     }
 
-    const currentVideoJobs = await sql()`SELECT id FROM video_jobs WHERE post_id=${id}`;
+    const currentVideoJobs = await sql`SELECT id FROM video_jobs WHERE post_id=${id}`;
     const videoJobIds = currentVideoJobs.map(job => job.id);
     const assetRows = videoJobIds.length
-      ? await sql()`SELECT DISTINCT asset.storage_key FROM video_job_assets AS asset
+      ? await sql`SELECT DISTINCT asset.storage_key FROM video_job_assets AS asset
           JOIN video_jobs AS job ON job.id=asset.job_id
           WHERE job.post_id=${id} AND asset.storage_key IS NOT NULL`
       : [];
@@ -145,7 +145,7 @@ export async function DELETE(_request, { params }) {
       await deleteR2Keys(client, bucket, keys);
     }
 
-    const deleted = await sql()`DELETE FROM posts WHERE id=${id} RETURNING id`;
+    const deleted = await sql`DELETE FROM posts WHERE id=${id} RETURNING id`;
     if (!deleted.length) return NextResponse.json({ error: "Post was not found during final deletion." }, { status: 404 });
     return NextResponse.json({
       deleted: true,
