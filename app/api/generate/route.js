@@ -20,8 +20,9 @@ export async function POST(request) {
       if (typeof body.postId !== "string") {
         return NextResponse.json({ error:"Post ID must be a string." }, { status:400 });
       }
-      const posts = await db()`SELECT id,script,settings FROM posts WHERE id=${body.postId}`;
+      const posts = await db()`SELECT id,script,settings,deleting_at FROM posts WHERE id=${body.postId}`;
       if (!posts.length) return NextResponse.json({ error:"Post not found." }, { status:404 });
+      if (posts[0].deleting_at) return NextResponse.json({ error:"This Post is being deleted and cannot start another workflow." }, { status:409 });
       postId = posts[0].id;
       script = posts[0].script;
       settings = normalizeVideoSettings(posts[0].settings);
@@ -63,7 +64,7 @@ export async function POST(request) {
     return NextResponse.json({ jobId, workflowId:started.workflowId, status:"queued" }, { status:202 });
   } catch (error) {
     if (jobId) {
-      try { await db()`UPDATE scene_generation_jobs SET status='failed',stage='failed',error=${String(error.message||error)},updated_at=NOW() WHERE id=${jobId}`; } catch {}
+      try { await db()`UPDATE scene_generation_jobs SET status='failed',stage='failed',error=${String(error.message||error)},updated_at=NOW() WHERE id=${jobId} AND status<>'cancelled'`; } catch {}
     }
     return NextResponse.json({ error:error.message || "Could not start scene generation." }, { status:500 });
   }

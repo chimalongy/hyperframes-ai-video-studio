@@ -86,8 +86,9 @@ export async function POST(request) {
     }
 
     if (postId) {
-      const postRows = await db()`SELECT id FROM posts WHERE id=${postId}`;
+      const postRows = await db()`SELECT id,deleting_at FROM posts WHERE id=${postId}`;
       if (!postRows.length) return NextResponse.json({ error:"Post not found." }, { status:404 });
+      if (postRows[0].deleting_at) return NextResponse.json({ error:"This Post is being deleted and cannot start another workflow." }, { status:409 });
     }
     if (!script || !Array.isArray(scenes) || !scenes.length) {
       return NextResponse.json({ error:"Script and scenes are required." }, { status:400 });
@@ -121,7 +122,7 @@ export async function POST(request) {
   } catch (error) {
     if (id) {
       try {
-        await db()`UPDATE video_jobs SET status='failed',stage='failed',error=${String(error.message||error)},updated_at=NOW() WHERE id=${id}`;
+        await db()`UPDATE video_jobs SET status='failed',stage='failed',error=${String(error.message||error)},updated_at=NOW() WHERE id=${id} AND status<>'cancelled'`;
       } catch (updateError) {
         console.error("Could not mark video job as failed:", updateError);
       }

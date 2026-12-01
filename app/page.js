@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   Aperture, ArrowRight, Clapperboard, Clock3, Film, LoaderCircle,
-  Plus, Settings2, WandSparkles, X
+  Plus, Settings2, Trash2, WandSparkles, X
 } from "lucide-react";
 import { DEFAULT_VIDEO_SETTINGS } from "@/lib/video-settings";
 
@@ -36,6 +36,8 @@ export default function Home() {
   const [script, setScript] = useState("");
   const [settings, setSettings] = useState(DEFAULT_VIDEO_SETTINGS);
   const [createError, setCreateError] = useState("");
+  const [deletingPostId, setDeletingPostId] = useState("");
+  const [actionError, setActionError] = useState("");
 
   const wordCount = useMemo(
     () => script.trim() ? script.trim().split(/\s+/).length : 0,
@@ -87,6 +89,27 @@ export default function Home() {
       setCreateError(error.message || "Could not create Post.");
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function deletePost(post) {
+    const confirmed = window.confirm(
+      `Permanently delete "${post.title}" and all of its workflow history and generated media from R2? This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setDeletingPostId(post.id);
+    setActionError("");
+    try {
+      const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, { method: "DELETE" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not delete Post.");
+      setPosts(current => current.filter(item => item.id !== post.id));
+      await refreshPosts();
+    } catch (error) {
+      setActionError(error.message || "Could not delete Post and its media.");
+    } finally {
+      setDeletingPostId("");
     }
   }
 
@@ -143,6 +166,11 @@ export default function Home() {
           {loadError}
         </div>
       )}
+      {actionError && (
+        <div role="alert" className="mb-5 rounded-xl border border-red-300/20 bg-red-400/[.06] p-4 text-sm text-red-200">
+          {actionError}
+        </div>
+      )}
 
       <section className="panel rounded-2xl p-5 md:p-7">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -171,12 +199,9 @@ export default function Home() {
               const stage = post.video_stage || post.scene_stage || "awaiting script";
               const postHref = `/pipeline?postId=${encodeURIComponent(post.id)}`;
               return (
-                <Link
-                  key={post.id}
-                  href={postHref}
-                  className="group rounded-xl border border-white/[.08] bg-black/20 p-4 transition hover:border-indigo-300/25 hover:bg-indigo-400/[.035]"
-                >
-                  <div className="mb-3 flex items-start justify-between gap-3">
+                <article key={post.id} className="group rounded-xl border border-white/[.08] bg-black/20 p-4 transition hover:border-indigo-300/25 hover:bg-indigo-400/[.035]">
+                  <div className="mb-3 flex items-start justify-between gap-2">
+                    <Link href={postHref} className="flex min-w-0 flex-1 items-start justify-between gap-3">
                     <div className="flex min-w-0 items-center gap-3">
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-indigo-300/15 bg-indigo-400/[.07] text-indigo-200">
                         <Film size={18} />
@@ -186,16 +211,31 @@ export default function Home() {
                     <span className={`shrink-0 rounded-full border px-2.5 py-1 text-[10px] capitalize ${statusStyle(status)}`}>
                       {status.replaceAll("_", " ")}
                     </span>
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => deletePost(post)}
+                      disabled={!!deletingPostId}
+                      aria-label={`Delete ${post.title}`}
+                      title="Delete Post and generated media"
+                      className="rounded-lg border border-red-300/15 p-2 text-red-300/70 hover:border-red-300/35 hover:bg-red-400/[.08] hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {deletingPostId === post.id
+                        ? <LoaderCircle size={15} className="animate-spin" />
+                        : <Trash2 size={15} />}
+                    </button>
                   </div>
-                  <p className="line-clamp-2 min-h-10 text-xs leading-5 text-slate-400">
-                    {post.script_characters ? `${post.script_characters.toLocaleString()} characters in script` : "Script not added"}
-                    {post.scene_error || post.video_error ? ` · ${post.scene_error || post.video_error}` : ""}
-                  </p>
-                  <div className="mt-4 flex items-center justify-between border-t border-white/[.06] pt-3 text-[10px] text-slate-500">
-                    <span className="flex items-center gap-1.5"><Clock3 size={12} />{formatTime(post.updated_at)}</span>
-                    <span className="flex items-center gap-1.5 capitalize">{stage.replaceAll("_", " ")}<ArrowRight size={13} className="transition group-hover:translate-x-0.5" /></span>
-                  </div>
-                </Link>
+                  <Link href={postHref} className="block">
+                    <p className="line-clamp-2 min-h-10 text-xs leading-5 text-slate-400">
+                      {post.script_characters ? `${post.script_characters.toLocaleString()} characters in script` : "Script not added"}
+                      {post.scene_error || post.video_error ? ` · ${post.scene_error || post.video_error}` : ""}
+                    </p>
+                    <div className="mt-4 flex items-center justify-between border-t border-white/[.06] pt-3 text-[10px] text-slate-500">
+                      <span className="flex items-center gap-1.5"><Clock3 size={12} />{formatTime(post.updated_at)}</span>
+                      <span className="flex items-center gap-1.5 capitalize">{stage.replaceAll("_", " ")}<ArrowRight size={13} className="transition group-hover:translate-x-0.5" /></span>
+                    </div>
+                  </Link>
+                </article>
               );
             })}
           </div>

@@ -110,7 +110,7 @@ export async function POST(request) {
     } catch (error) {
       await db()`UPDATE scene_generation_jobs
         SET status='failed',stage='failed',error=${String(error.message || error)},updated_at=NOW()
-        WHERE id=${sceneJobId}`;
+        WHERE id=${sceneJobId} AND status<>'cancelled'`;
       console.error("Post was saved but scene planning could not start:", error);
       return NextResponse.json({
         error: error.message || "Post was saved, but scene planning could not start.",

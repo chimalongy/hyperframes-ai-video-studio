@@ -563,6 +563,55 @@ export default {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") return response({ ok:true, service:"frameforge-cloudflare-workflows" });
     try {
+      if (request.method === "POST" && url.pathname === "/cancel-post") {
+        const body = await request.json();
+        const postId = required(body.postId, "postId");
+        if (!body.config || typeof body.config !== "object" || Array.isArray(body.config)) {
+          return response({ error:"Application database configuration was not supplied." }, 400);
+        }
+        const runtimeEnv = Object.assign({}, env, body.config);
+        const sql = database(runtimeEnv);
+        const posts = await sql`SELECT id FROM posts WHERE id=${postId} AND deleting_at IS NOT NULL`;
+        if (!posts.length) return response({ error:"Post deletion was not requested or the Post was not found." }, 409);
+
+        const [sceneJobs, videoJobs] = await Promise.all([
+          sql`SELECT id,status,stage,workflow_id FROM scene_generation_jobs WHERE post_id=${postId}`,
+          sql`SELECT id,status,stage,workflow_id FROM video_jobs WHERE post_id=${postId}`
+        ]);
+        for (const [kind, jobs] of [["scene", sceneJobs], ["video", videoJobs]]) {
+          for (const job of jobs) {
+            const active = ["queued","running","cancel_requested"].includes(job.status);
+            if (!active && !job.workflow_id) continue;
+            if (job.workflow_id) {
+              const instance = await env.FRAMEFORGE_WORKFLOW.get(job.workflow_id);
+              const instanceStatus = await instance.status();
+              if (["queued","running","paused","waiting","waitingForPause"].includes(instanceStatus.status)) {
+                await instance.terminate();
+              } else if (instanceStatus.status === "unknown") {
+                throw new Error(`Could not confirm Workflow state for ${kind} job ${job.id}.`);
+              }
+            }
+            const stage = job.stage || (kind === "scene" ? "script_analysis" : "kokoro_audio");
+            const pipeline = JSON.stringify({
+              [stage]: {
+                status:"cancelled",
+                label:"Cancelled because its Post is being deleted",
+                updatedAt:new Date().toISOString()
+              }
+            });
+            if (active && kind === "scene") {
+              await sql`UPDATE scene_generation_jobs SET status='cancelled',stage='cancelled',error=NULL,
+                pipeline=COALESCE(pipeline,'{}'::jsonb)||${pipeline}::jsonb,updated_at=NOW()
+                WHERE id=${job.id} AND status IN ('queued','running','cancel_requested')`;
+            } else if (active) {
+              await sql`UPDATE video_jobs SET status='cancelled',stage='cancelled',error=NULL,
+                pipeline=COALESCE(pipeline,'{}'::jsonb)||${pipeline}::jsonb,updated_at=NOW()
+                WHERE id=${job.id} AND status IN ('queued','running','cancel_requested')`;
+            }
+          }
+        }
+        return response({ postId, cancelledJobs:sceneJobs.length+videoJobs.length });
+      }
       if (request.method === "POST" && url.pathname === "/cancel-video") {
         const body = await request.json();
         const jobId = required(body.jobId, "jobId");
@@ -614,13 +663,34 @@ export default {
         const instanceId = `${kind}-${jobId}-${crypto.randomUUID().slice(0,8)}`.slice(0,100);
         if (!body.config || typeof body.config !== "object") return response({ error:"Application environment configuration was not supplied." }, 400);
         const runtimeEnv = Object.assign({}, env, body.config);
+        const sql = database(runtimeEnv);
+        const jobRows = kind === "scene"
+          ? await sql`SELECT post_id FROM scene_generation_jobs WHERE id=${jobId}`
+          : await sql`SELECT post_id FROM video_jobs WHERE id=${jobId}`;
+        if (!jobRows.length) return response({ error:"Workflow job not found." }, 404);
+        if (jobRows[0].post_id) {
+          const posts = await sql`SELECT deleting_at FROM posts WHERE id=${jobRows[0].post_id}`;
+          if (!posts.length || posts[0].deleting_at) {
+            return response({ error:"This Post is being deleted and cannot start another workflow." }, 409);
+          }
+        }
         const instance = await env.FRAMEFORGE_WORKFLOW.create({
           id: instanceId,
           params: { ...body, kind, jobId, startAt, workerPublicUrl:url.origin }
         });
-        const sql = database(runtimeEnv);
-        if (kind === "scene") await sql`UPDATE scene_generation_jobs SET workflow_id=${instance.id},updated_at=NOW() WHERE id=${jobId}`;
-        else await sql`UPDATE video_jobs SET workflow_id=${instance.id},updated_at=NOW() WHERE id=${jobId}`;
+        const updated = kind === "scene"
+          ? await sql`UPDATE scene_generation_jobs AS job SET workflow_id=${instance.id},updated_at=NOW()
+              WHERE job.id=${jobId} AND job.status<>'cancelled'
+                AND (job.post_id IS NULL OR EXISTS (SELECT 1 FROM posts AS post WHERE post.id=job.post_id AND post.deleting_at IS NULL))
+              RETURNING id`
+          : await sql`UPDATE video_jobs AS job SET workflow_id=${instance.id},updated_at=NOW()
+              WHERE job.id=${jobId} AND job.status<>'cancelled'
+                AND (job.post_id IS NULL OR EXISTS (SELECT 1 FROM posts AS post WHERE post.id=job.post_id AND post.deleting_at IS NULL))
+              RETURNING id`;
+        if (!updated.length) {
+          await instance.terminate();
+          return response({ error:"The Post is being deleted or the job was cancelled." }, 409);
+        }
         return response({ workflowId:instance.id, jobId, status:"queued" }, 202);
       }
       if (request.method === "GET" && url.pathname.startsWith("/status/")) {

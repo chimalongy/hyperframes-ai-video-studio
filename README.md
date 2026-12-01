@@ -38,7 +38,7 @@ When hosted, these variables must be added to the Next.js application's hosting 
 
 ## Database setup
 
-Run `db/schema.sql` against the Neon database before starting the application, including when upgrading an existing deployment. It creates the `posts` table, associates scene and video jobs with their Post, and backfills existing job chains (including standalone jobs) into Posts. The migration is safe to rerun. The schema also extends the job/asset tables for Workflow IDs and pipeline progress and creates the `app_settings` table used by the Settings page; it does not introduce a separate queue database.
+Run `db/schema.sql` against the Neon database before starting the application, including when upgrading an existing deployment. It creates the `posts` table, associates scene and video jobs with their Post, and backfills existing job chains (including standalone jobs) into Posts. Post deletion cascades to its jobs and assets. The migration is safe to rerun. The schema also extends the job/asset tables for Workflow IDs and pipeline progress and creates the `app_settings` table used by the Settings page; it does not introduce a separate queue database.
 
 ## Deploy Cloudflare Workflows
 
@@ -75,7 +75,7 @@ npm install
 npm run dev
 ```
 
-The Studio lists saved Posts and creates new ones with a title and script. Creating a Post stores both in Neon and starts scene planning. Opening a Post scopes the Execution pipeline to its complete history; the pipeline displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered.
+The Studio lists saved Posts and creates new ones with a title and script. Creating a Post stores both in Neon and starts scene planning. Opening a Post scopes the Execution pipeline to its complete history; the pipeline displays each stage, per-scene work, status and errors, and allows individual stages to be retriggered. Deleting a Post stops its active workflows, removes its generated objects from R2, then deletes the Post and its database history.
 
 In the Execution pipeline's **Prepared scene plan** step, **Copy system prompt** copies the complete Groq JSON request (prompt, schema, model, and generation parameters; no API key). **Paste scene plans** accepts the plan JSON; saving it clears stale media and restarts production from narration with the revised scenes.
 

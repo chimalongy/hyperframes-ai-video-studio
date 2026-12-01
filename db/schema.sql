@@ -63,14 +63,24 @@ CREATE TABLE IF NOT EXISTS posts (
   title TEXT NOT NULL,
   script TEXT NOT NULL,
   settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+  deleting_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS deleting_at TIMESTAMPTZ;
 
 ALTER TABLE scene_generation_jobs
   ADD COLUMN IF NOT EXISTS post_id TEXT REFERENCES posts(id) ON DELETE SET NULL;
 ALTER TABLE video_jobs
   ADD COLUMN IF NOT EXISTS post_id TEXT REFERENCES posts(id) ON DELETE SET NULL;
+ALTER TABLE scene_generation_jobs DROP CONSTRAINT IF EXISTS scene_generation_jobs_post_id_fkey;
+ALTER TABLE scene_generation_jobs
+  ADD CONSTRAINT scene_generation_jobs_post_id_fkey
+  FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE;
+ALTER TABLE video_jobs DROP CONSTRAINT IF EXISTS video_jobs_post_id_fkey;
+ALTER TABLE video_jobs
+  ADD CONSTRAINT video_jobs_post_id_fkey
+  FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE;
 
 CREATE INDEX IF NOT EXISTS scene_generation_jobs_post_idx
   ON scene_generation_jobs(post_id, created_at DESC);
