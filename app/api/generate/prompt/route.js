@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { buildGroqJsonRequest, buildScenePlanPrompt, scenePlanSchema } from "@/cloudflare/prompts.js";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { buildLlmJsonRequest, buildScenePlanPrompt, scenePlanSchema } from "@/cloudflare/prompts.js";
+import { getLlmSettings } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 
@@ -24,10 +24,10 @@ export async function POST(request) {
       sceneSeconds: Math.min(12, Math.max(3, Number(body.settings?.sceneSeconds) || 7)),
       style: String(body.settings?.style || "Dark premium technology documentary.")
     };
-    const { model } = await getGroqSettings();
+    const { model } = await getLlmSettings();
 
     return NextResponse.json({
-      request: buildGroqJsonRequest(buildScenePlanPrompt(script, settings), scenePlanSchema, model)
+      request: buildLlmJsonRequest(buildScenePlanPrompt(script, settings), scenePlanSchema, model)
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Could not build scene-planning request:", error);

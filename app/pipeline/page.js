@@ -265,7 +265,7 @@ function PasteSceneCodeForm({ scenes, initialSceneId, bulk = false, rerenderOnSa
         {bulk
           ? "Paste one JSON object keyed by every planned scene ID. Each value must contain non-empty html, css, javascript, and designNotes strings."
           : "Paste one JSON object with non-empty html, css, javascript, and designNotes fields."}
-        {" "}Saving this output does not call Groq.
+        {" "}Saving this output does not call the LLM.
         {rerenderOnSave && " Once every scene has code, the current render is stopped if necessary and rendering restarts with the saved code."}
       </p>
       <textarea
@@ -436,7 +436,7 @@ export default function PipelinePage() {
     setModal({ title, content });
   }
 
-  async function copyGroqRequest(sceneId = null) {
+  async function copyLlmRequest(sceneId = null) {
     if (!job) return;
     const requestKey = sceneId || "all";
     setCopyingRequestSceneId(requestKey);
@@ -447,13 +447,13 @@ export default function PipelinePage() {
       const base = job.kind === "video" ? `/api/jobs/${encodeURIComponent(job.id)}/scene-code` : `/api/generate/${encodeURIComponent(job.id)}/scene-code`;
       const response = await fetch(`${base}${query}`, { cache: "no-store" });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not build the Groq request.");
+      if (!response.ok) throw new Error(data.error || "Could not build the LLM request.");
       await navigator.clipboard.writeText(JSON.stringify(data.request, null, 2));
       setNotice(sceneId
-        ? `Groq request body copied for ${sceneId}. The API key is not included.`
-        : "All-scenes Groq request body copied. The API key is not included.");
+        ? `LLM request body copied for ${sceneId}. Credentials are not included.`
+        : "All-scenes LLM request body copied. Credentials are not included.");
     } catch (error) {
-      setError(error.message || "Could not copy the Groq request.");
+      setError(error.message || "Could not copy the LLM request.");
     } finally {
       setCopyingRequestSceneId("");
     }
@@ -1011,7 +1011,7 @@ export default function PipelinePage() {
                     >
                       <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-white/[.07] pt-4">
                         <ActionButton
-                          onClick={() => copyGroqRequest()}
+                          onClick={() => copyLlmRequest()}
                           disabled={transcriptStatusOverall !== "completed" || !!copyingRequestSceneId}
                           icon={copyingRequestSceneId === "all" ? <LoaderCircle size={13} className="animate-spin" /> : <Copy size={13} />}
                         >
@@ -1107,7 +1107,7 @@ export default function PipelinePage() {
                             isVideo={job.kind === "video"}
                             onPlan={() => showScenePlan(scene, index)}
                             onCode={() => showCode(scene)}
-                            onCopyCodePrompt={job.kind === "video" ? () => copyGroqRequest(scene.id) : null}
+                            onCopyCodePrompt={job.kind === "video" ? () => copyLlmRequest(scene.id) : null}
                             onPasteCode={manualCodeAvailable ? () => showPasteSceneCode(scene.id) : null}
                             copyingPrompt={copyingRequestSceneId === scene.id}
                             copyDisabled={!!copyingRequestSceneId || !codeTimingReady}

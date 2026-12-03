@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { assertLlmEnvConfig } from "@/lib/llm-settings";
 import { normalizeScenePlan } from "@/lib/scene-plan";
 import { normalizeVideoSettings } from "@/lib/video-settings";
 
@@ -56,7 +56,11 @@ export async function POST(request) {
       return NextResponse.json({ jobId, status:"completed", result, manual:true }, { status:201 });
     }
 
-    if (!(await getGroqSettings()).apiKey) return NextResponse.json({ error:"GROQ_API_KEY is not configured. Save it in the Settings page." }, { status:400 });
+    try {
+      assertLlmEnvConfig();
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     jobId = crypto.randomUUID();
     await db()`INSERT INTO scene_generation_jobs (id,status,stage,script,pipeline,pipeline_data,post_id)
       VALUES (${jobId},'queued','queued',${script},'{}'::jsonb,${JSON.stringify({settings})}::jsonb,${postId})`;

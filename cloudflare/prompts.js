@@ -17,12 +17,27 @@ export function buildSceneCodeBatchSchema(scenes) {
   };
 }
 
-export function buildGroqJsonRequest(prompt, schema, model) {
+export const DEFAULT_LLM_MODEL = "moonshotai/Kimi-K3.1-Pro";
+
+export function buildLlmJsonRequest(prompt, schema, model) {
   return {
-    model: model || "llama-3.3-70b-versatile",
-    messages: [{ role: "user", content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}` }],
-    response_format: { type: "json_object" },
-    temperature: 0.7
+    model: model || DEFAULT_LLM_MODEL,
+    messages: [
+      {
+        role: "system",
+        content: "You are a motion-graphics director and creative developer. Return only valid JSON matching the requested schema, with no markdown fences or extra commentary."
+      },
+      {
+        role: "user",
+        content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}`
+      }
+    ],
+    temperature: 0.3,
+    max_tokens: 8192,
+    top_p: 0.9,
+    stream: false,
+    reasoning_effort: "none",
+    response_format: { type: "json_object" }
   };
 }
 

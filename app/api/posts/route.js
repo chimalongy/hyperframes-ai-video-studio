@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { assertLlmEnvConfig } from "@/lib/llm-settings";
 import { normalizeVideoSettings } from "@/lib/video-settings";
 
 export const runtime = "nodejs";
@@ -70,8 +70,10 @@ export async function POST(request) {
     if (script.trim().length < 80) {
       return NextResponse.json({ error: "Paste a script with at least 80 characters." }, { status: 400 });
     }
-    if (!(await getGroqSettings()).apiKey) {
-      return NextResponse.json({ error: "GROQ_API_KEY is not configured. Save it in the Settings page." }, { status: 400 });
+    try {
+      assertLlmEnvConfig();
+    } catch (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
 
     const settings = normalizeVideoSettings(body.settings);

@@ -53,10 +53,12 @@ CREATE INDEX IF NOT EXISTS video_job_assets_job_idx ON video_job_assets(job_id);
 
 CREATE TABLE IF NOT EXISTS app_settings (
   id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-  groq_api_key TEXT NOT NULL DEFAULT '',
-  groq_model TEXT NOT NULL DEFAULT 'llama-3.3-70b-versatile',
+  llm_model TEXT NOT NULL DEFAULT 'moonshotai/Kimi-K3.1-Pro',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS llm_model TEXT NOT NULL DEFAULT 'moonshotai/Kimi-K3.1-Pro';
+ALTER TABLE app_settings DROP COLUMN IF EXISTS groq_api_key;
+ALTER TABLE app_settings DROP COLUMN IF EXISTS groq_model;
 
 CREATE TABLE IF NOT EXISTS posts (
   id TEXT PRIMARY KEY,

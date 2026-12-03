@@ -1,7 +1,7 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
 import { neon } from "@neondatabase/serverless";
 import {
-  buildGroqJsonRequest,
+  buildLlmJsonRequest,
   buildSceneCodePrompt,
   buildScenePlanPrompt,
   resolveSceneAudioDuration,
@@ -62,36 +62,75 @@ async function jsonRequest(url, options = {}) {
   }
   return data;
 }
-async function groqJson(apiKey, prompt, schema, model) {
+function llmEndpoint(rawUrl) {
+  const base = required(rawUrl, "LLM_API_URL")
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/v1\/chat\/completions$/i, "");
+  return `${base}/v1/chat/completions`;
+}
+function redactSecrets(message, secrets) {
+  let safe = String(message || "");
+  for (const secret of secrets) {
+    if (!secret) continue;
+    safe = safe.replaceAll(secret, "[redacted]").replaceAll(encodeURIComponent(secret), "[redacted]");
+  }
+  return safe;
+}
+function parseLlmJsonText(rawText, finishReason) {
+  const text = String(rawText || "").trim();
+  const candidates = [text];
+  const fenceStripped = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  if (fenceStripped && fenceStripped !== text) candidates.push(fenceStripped);
+  const firstBrace = fenceStripped.indexOf("{");
+  const lastBrace = fenceStripped.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(fenceStripped.slice(firstBrace, lastBrace + 1));
+  }
+  for (const candidate of candidates) {
+    try { return JSON.parse(candidate); } catch {}
+  }
+  const suffix = finishReason === "length" ? " (response truncated at max_tokens)" : "";
+  const error = new Error(`LLM returned invalid JSON${suffix}.`);
+  error.code = "invalid_json";
+  throw error;
+}
+async function llmJson(env, prompt, schema) {
+  const url = llmEndpoint(env.LLM_API_URL);
+  const tokenId = required(env.MODAL_PROXY_TOKEN_ID, "MODAL_PROXY_TOKEN_ID");
+  const tokenSecret = required(env.MODAL_PROXY_TOKEN_SECRET, "MODAL_PROXY_TOKEN_SECRET");
+  const bearerToken = `${tokenId}.${tokenSecret}`;
+  const payload = buildLlmJsonRequest(prompt, schema, env.LLM_MODEL);
+
   let result;
   try {
-    result = await jsonRequest(
-      "https://api.groq.com/openai/v1/chat/completions",
-      {
+    try {
+      result = await jsonRequest(url, {
         method: "POST",
-        headers: { authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify(buildGroqJsonRequest(prompt, schema, model))
+        headers: { authorization: `Bearer ${bearerToken}` },
+        body: JSON.stringify(payload)
+      });
+    } catch (firstError) {
+      const msg = String(firstError.message || firstError);
+      if (/returned (400|422):/i.test(msg) && /response_format/i.test(msg)) {
+        const { response_format: _ignored, ...fallbackPayload } = payload;
+        result = await jsonRequest(url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearerToken}` },
+          body: JSON.stringify(fallbackPayload)
+        });
+      } else {
+        throw firstError;
       }
-    );
+    }
   } catch (error) {
-    const safeMessage = String(error.message || error)
-      .replaceAll(apiKey, "[redacted]")
-      .replaceAll(encodeURIComponent(apiKey), "[redacted]");
-    const safeError = new Error(safeMessage);
+    const safeError = new Error(redactSecrets(error.message || error, [bearerToken, tokenId, tokenSecret]));
     safeError.code = error.code;
     throw safeError;
   }
-  const text = result.choices?.[0]?.message?.content || "";
-  try { return JSON.parse(text); }
-  catch {
-    const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-    try { return JSON.parse(cleaned); }
-    catch {
-      const error = new Error("Groq returned invalid JSON.");
-      error.code = "invalid_json";
-      throw error;
-    }
-  }
+
+  const choice = result.choices?.[0];
+  return parseLlmJsonText(choice?.message?.content || "", choice?.finish_reason);
 }
 async function markStep(env, kind, id, key, state, extra = {}) {
   const sql = database(env);
@@ -195,7 +234,6 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const targetKind = p.targetKind || "scene";
       try {
         await stepRun(step, env, targetKind, id, childKey, `Generate code: ${p.scene.title}`, async () => {
-          const apiKey = required(env.GROQ_API_KEY, "GROQ_API_KEY");
           const prompt = buildSceneCodePrompt({
             scene: p.scene,
             settings: p.settings,
@@ -203,9 +241,9 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             previousSceneTitles: p.previousSceneTitles || [],
             timing: p.timing
           });
-          const code = await groqJson(apiKey, prompt, sceneCodeSchema, env.GROQ_MODEL);
+          const code = await llmJson(env, prompt, sceneCodeSchema);
           if (!["html","css","javascript","designNotes"].every(key => typeof code[key] === "string" && code[key].trim())) {
-            throw new Error(`Groq returned incomplete code for ${p.scene.title}.`);
+            throw new Error(`LLM returned incomplete code for ${p.scene.title}.`);
           }
           if (targetKind === "video") {
             await sql`UPDATE video_jobs AS job
@@ -287,16 +325,18 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         const rows = await sql`SELECT id,script,result,pipeline_data FROM scene_generation_jobs WHERE id=${id}`;
         if (!rows.length) throw new Error(`Scene generation job ${id} not found.`);
         const job = rows[0];
-        const apiKey = required(env.GROQ_API_KEY, "GROQ_API_KEY");
+        required(env.LLM_API_URL, "LLM_API_URL");
+        required(env.MODAL_PROXY_TOKEN_ID, "MODAL_PROXY_TOKEN_ID");
+        required(env.MODAL_PROXY_TOKEN_SECRET, "MODAL_PROXY_TOKEN_SECRET");
         const settings = p.settings || job.pipeline_data?.settings || {};
         let plan = job.pipeline_data?.plan || null;
 
         if (shouldRun("script_analysis")) {
           currentStage = "script_analysis";
-          plan = await stepRun(step, env, kind, id, "script_analysis", "Groq script analysis", async () => {
-            const generated = await groqJson(apiKey, buildScenePlanPrompt(job.script, settings), scenePlanSchema, env.GROQ_MODEL);
+          plan = await stepRun(step, env, kind, id, "script_analysis", "Kimi script analysis", async () => {
+            const generated = await llmJson(env, buildScenePlanPrompt(job.script, settings), scenePlanSchema);
             if (!Array.isArray(generated.scenes) || !generated.scenes.length || generated.scenes.length > 40) {
-              throw new Error("Groq must return between 1 and 40 scenes.");
+              throw new Error("LLM must return between 1 and 40 scenes.");
             }
             generated.scenes = generated.scenes.map((scene, i) => ({
               ...scene, id:`scene-${String(i + 1).padStart(2,"0")}`,
@@ -408,7 +448,11 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           ? scenes.filter(scene => scene.id === p.sceneId)
           : scenes.filter(scene => !hasCompleteSceneCode(scene.code));
         if (p.sceneId && !scenesToGenerate.length) throw new Error(`Scene ${p.sceneId} was not found in this video job.`);
-        if (scenesToGenerate.length) required(env.GROQ_API_KEY,"GROQ_API_KEY");
+        if (scenesToGenerate.length) {
+          required(env.LLM_API_URL, "LLM_API_URL");
+          required(env.MODAL_PROXY_TOKEN_ID, "MODAL_PROXY_TOKEN_ID");
+          required(env.MODAL_PROXY_TOKEN_SECRET, "MODAL_PROXY_TOKEN_SECRET");
+        }
 
         await step.do("spawn-timed-scene-code-workers", async () => {
           const instances = scenesToGenerate.map(scene => {

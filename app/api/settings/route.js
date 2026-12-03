@@ -1,18 +1,15 @@
 import { NextResponse } from "next/server";
-import { getGroqSettings, saveGroqSettings } from "@/lib/groq-settings";
+import { getLlmSettings, saveLlmModel } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const settings = await getGroqSettings();
-    return NextResponse.json({
-      hasApiKey: Boolean(settings.apiKey),
-      model: settings.model
-    }, { headers: { "cache-control": "no-store" } });
+    const settings = await getLlmSettings();
+    return NextResponse.json(settings, { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "Could not load Groq settings." }, { status: 500 });
+    return NextResponse.json({ error: error.message || "Could not load LLM settings." }, { status: 500 });
   }
 }
 
@@ -30,30 +27,12 @@ export async function PUT(request) {
 
     const model = typeof body.model === "string" ? body.model.trim() : "";
     if (!model || model.length > 200) {
-      return NextResponse.json({ error: "Enter a Groq model ID no longer than 200 characters." }, { status: 400 });
-    }
-    if (body.apiKey !== undefined && typeof body.apiKey !== "string") {
-      return NextResponse.json({ error: "The Groq API key must be a string." }, { status: 400 });
-    }
-    if (body.clearApiKey !== undefined && typeof body.clearApiKey !== "boolean") {
-      return NextResponse.json({ error: "clearApiKey must be a boolean." }, { status: 400 });
+      return NextResponse.json({ error: "Enter a model ID no longer than 200 characters." }, { status: 400 });
     }
 
-    const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : null;
-    if (apiKey && apiKey.length > 512) {
-      return NextResponse.json({ error: "The Groq API key is too long." }, { status: 400 });
-    }
-
-    const settings = await saveGroqSettings({
-      apiKey,
-      model,
-      clearApiKey: body.clearApiKey === true
-    });
-    return NextResponse.json({
-      hasApiKey: Boolean(settings.apiKey),
-      model: settings.model
-    }, { headers: { "cache-control": "no-store" } });
+    const settings = await saveLlmModel(model);
+    return NextResponse.json(settings, { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "Could not save Groq settings." }, { status: 500 });
+    return NextResponse.json({ error: error.message || "Could not save LLM settings." }, { status: 500 });
   }
 }

@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
 import {
   buildAllSceneCodePrompt,
-  buildGroqJsonRequest,
+  buildLlmJsonRequest,
   buildSceneCodeBatchSchema,
   buildSceneCodePrompt,
   sceneCodeSchema
 } from "@/cloudflare/prompts.js";
 import { db } from "@/lib/db";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { getLlmSettings } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,7 +29,7 @@ export async function GET(request, { params }) {
     const scenes = getScenes(job);
     if (!scenes.length) return NextResponse.json({ error: "The scene plan is not available yet." }, { status: 409 });
 
-    const requestSettings = await getGroqSettings();
+    const requestSettings = await getLlmSettings();
     const settings = job.pipeline_data?.settings || job.result?.settings || {};
     const plan = job.pipeline_data?.plan || job.result || {};
     let prompt;
@@ -50,7 +50,7 @@ export async function GET(request, { params }) {
     }
 
     return NextResponse.json({
-      request: buildGroqJsonRequest(prompt, schema, requestSettings.model)
+      request: buildLlmJsonRequest(prompt, schema, requestSettings.model)
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Could not build scene-code request:", error);

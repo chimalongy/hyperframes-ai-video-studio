@@ -244,7 +244,7 @@ export default function Home() {
 
       <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-white/[.07] pt-5 text-[11px] text-slate-600">
         <span>FrameForge AI · Post-based video production</span>
-        <span>Next.js · Groq · HyperFrames · FFmpeg</span>
+        <span>Next.js · Kimi · HyperFrames · FFmpeg</span>
       </footer>
 
       {showForm && (

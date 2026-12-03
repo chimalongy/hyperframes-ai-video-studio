@@ -2,7 +2,7 @@ import "./globals.css";
 
 export const metadata = {
   title: "FrameForge — AI Video Studio",
-  description: "Generate code-driven motion graphics videos with Groq and HyperFrames."
+  description: "Generate code-driven motion graphics videos with Kimi and HyperFrames."
 };
 
 export default function RootLayout({ children }) {

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   buildAllSceneCodePrompt,
-  buildGroqJsonRequest,
+  buildLlmJsonRequest,
   buildSceneCodeBatchSchema,
   buildSceneCodePrompt,
   resolveSceneAudioDuration,
@@ -9,7 +9,7 @@ import {
 } from "@/cloudflare/prompts.js";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { getLlmSettings } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -140,9 +140,9 @@ export async function GET(request, { params }) {
       schema = buildSceneCodeBatchSchema(scenes);
     }
 
-    const requestSettings = await getGroqSettings();
+    const requestSettings = await getLlmSettings();
     return NextResponse.json({
-      request: buildGroqJsonRequest(prompt, schema, requestSettings.model)
+      request: buildLlmJsonRequest(prompt, schema, requestSettings.model)
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Could not build timed scene-code request:", error);

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { getGroqSettings } from "@/lib/groq-settings";
+import { assertLlmEnvConfig } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -93,8 +93,12 @@ export async function POST(request) {
     if (!script || !Array.isArray(scenes) || !scenes.length) {
       return NextResponse.json({ error:"Script and scenes are required." }, { status:400 });
     }
-    if (scenes.some(scene => !completeCode(scene.code)) && !(await getGroqSettings()).apiKey) {
-      return NextResponse.json({ error:"GROQ_API_KEY is not configured. Save it in the Settings page." }, { status:400 });
+    if (scenes.some(scene => !completeCode(scene.code))) {
+      try {
+        assertLlmEnvConfig();
+      } catch (error) {
+        return NextResponse.json({ error: error.message }, { status: 400 });
+      }
     }
     settings = { ...settings, creativeDirection };
 
