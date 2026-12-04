@@ -266,14 +266,14 @@ export function buildSceneCodeRepairPrompt({
   previousSceneTitles,
   timing,
   existingCode,
-  error
+  error,
 }) {
   const basePrompt = buildSceneCodePrompt({
     scene,
     settings,
     creativeDirection,
     previousSceneTitles,
-    timing
+    timing,
   });
   return `${basePrompt}
 
