@@ -221,6 +221,10 @@ def _scene_html(scene: dict[str, Any], settings: dict[str, int]) -> str:
     cdn_pattern = r'https?://(?:cdn\.jsdelivr\.net/npm|cdnjs\.cloudflare\.com/ajax/libs)/gsap@[^"\']+/dist/gsap(?:\.min)?\.js'
     clean_html = re.sub(cdn_pattern, './gsap.min.js', code['html'])
     clean_js = re.sub(cdn_pattern, './gsap.min.js', code['javascript'])
+    if re.search(r"</style\b", code['css'], re.IGNORECASE):
+        raise ValueError(f"Scene {scene_id} CSS contains a closing </style> tag.")
+    if re.search(r"</script\b", clean_js, re.IGNORECASE):
+        raise ValueError(f"Scene {scene_id} JavaScript contains a closing </script> tag.")
 
     width, height = settings["width"], settings["height"]
     return f"""<!doctype html>
@@ -401,6 +405,12 @@ def render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
                 render_scene = dict(scene)
                 render_scene["duration"] = duration
+                scene_js_check = scene_dir / "scene-check.js"
+                scene_js_check.write_text(str((render_scene.get("code") or {}).get("javascript") or ""), encoding="utf-8")
+                try:
+                    _run(["node", "--check", str(scene_js_check)], scene_dir, timeout=30)
+                finally:
+                    scene_js_check.unlink(missing_ok=True)
                 (scene_dir / "index.html").write_text(_scene_html(render_scene, settings), encoding="utf-8")
                 raw_video = scene_dir / "scene-video.mp4"
                 _run(

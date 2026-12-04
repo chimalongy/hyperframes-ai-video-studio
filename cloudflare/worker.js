@@ -8,6 +8,7 @@ import {
   scenePlanSchema,
   sceneCodeSchema
 } from "./prompts.js";
+import { validateSceneCode } from "./scene-validation.js";
 
 const STAGE_ORDER = {
   scene: ["script_analysis"],
@@ -202,16 +203,26 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const targetKind = p.targetKind || "scene";
       try {
         await stepRun(step, env, targetKind, id, childKey, `Generate code: ${p.scene.title}`, async () => {
-          const prompt = buildSceneCodePrompt({
+          const basePrompt = buildSceneCodePrompt({
             scene: p.scene,
             settings: p.settings,
             creativeDirection: p.creativeDirection || "",
             previousSceneTitles: p.previousSceneTitles || [],
             timing: p.timing
           });
-          const code = await llmJson(env, prompt, sceneCodeSchema);
-          if (!["html","css","javascript","designNotes"].every(key => typeof code[key] === "string" && code[key].trim())) {
-            throw new Error(`LLM returned incomplete code for ${p.scene.title}.`);
+          let code = null;
+          let validation = { ok: false, error: "Code generation did not run." };
+          let prompt = basePrompt;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            code = await llmJson(env, prompt, sceneCodeSchema);
+            validation = validateSceneCode(code, p.scene.id);
+            if (validation.ok) break;
+            if (attempt < 3) {
+              prompt = `${basePrompt}\n\nIMPORTANT REPAIR INSTRUCTION:\nYour previous JSON output failed validation with this error:\n${validation.error}\n\nFix that issue completely (make sure every variable/identifier in javascript is declared, there are no typos like "ntl", and window.__timelines["${p.scene.id}"] = tl; is registered). Return only valid JSON.`;
+            }
+          }
+          if (!validation.ok) {
+            throw new Error(`Invalid scene code for ${p.scene.title}: ${validation.error}`);
           }
           if (targetKind === "video") {
             await sql`UPDATE video_jobs AS job

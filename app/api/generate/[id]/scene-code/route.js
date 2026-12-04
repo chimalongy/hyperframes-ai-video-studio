@@ -6,6 +6,7 @@ import {
   buildSceneCodePrompt,
   sceneCodeSchema
 } from "@/cloudflare/prompts.js";
+import { validateSceneCode } from "@/cloudflare/scene-validation.js";
 import { db } from "@/lib/db";
 import { getLlmSettings } from "@/lib/llm-settings";
 
@@ -110,6 +111,12 @@ export async function POST(request, { params }) {
         || fields.some(field => typeof sceneCode[field] !== "string" || !sceneCode[field].trim())) {
         return NextResponse.json({
           error: `Code for ${idForScene} must include non-empty html, css, javascript, and designNotes strings.`
+        }, { status: 400 });
+      }
+      const validation = validateSceneCode(sceneCode, idForScene);
+      if (!validation.ok) {
+        return NextResponse.json({
+          error: `Code for ${idForScene} failed validation: ${validation.error}`
         }, { status: 400 });
       }
       savedCodes[idForScene] = Object.fromEntries(fields.map(field => [field, sceneCode[field]]));
