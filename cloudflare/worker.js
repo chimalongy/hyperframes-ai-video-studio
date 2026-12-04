@@ -90,7 +90,7 @@ function parseLlmJsonText(rawText, finishReason) {
   for (const candidate of candidates) {
     try { return JSON.parse(candidate); } catch {}
   }
-  const suffix = finishReason === "length" ? " (response truncated at max_tokens)" : "";
+  const suffix = finishReason === "length" ? " (response truncated: finish_reason=length)" : "";
   const error = new Error(`LLM returned invalid JSON${suffix}.`);
   error.code = "invalid_json";
   throw error;

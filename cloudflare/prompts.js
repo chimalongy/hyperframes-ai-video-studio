@@ -4,16 +4,18 @@ export const sceneCodeSchema = {
     html: { type: "string" },
     css: { type: "string" },
     javascript: { type: "string" },
-    designNotes: { type: "string" }
+    designNotes: { type: "string" },
   },
-  required: ["html", "css", "javascript", "designNotes"]
+  required: ["html", "css", "javascript", "designNotes"],
 };
 
 export function buildSceneCodeBatchSchema(scenes) {
   return {
     type: "object",
-    properties: Object.fromEntries(scenes.map(scene => [scene.id, sceneCodeSchema])),
-    required: scenes.map(scene => scene.id)
+    properties: Object.fromEntries(
+      scenes.map((scene) => [scene.id, sceneCodeSchema]),
+    ),
+    required: scenes.map((scene) => scene.id),
   };
 }
 
@@ -25,19 +27,19 @@ export function buildLlmJsonRequest(prompt, schema, model) {
     messages: [
       {
         role: "system",
-        content: "You are a motion-graphics director and creative developer. Return only valid JSON matching the requested schema, with no markdown fences or extra commentary."
+        content:
+          "You are a motion-graphics director and creative developer. Return only valid JSON matching the requested schema, with no markdown fences or extra commentary.",
       },
       {
         role: "user",
-        content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}`
-      }
+        content: `${prompt}\n\nJSON schema:\n${JSON.stringify(schema)}`,
+      },
     ],
     temperature: 0.3,
-    max_tokens: 8192,
     top_p: 0.9,
     stream: false,
     reasoning_effort: "none",
-    response_format: { type: "json_object" }
+    response_format: { type: "json_object" },
   };
 }
 
@@ -46,12 +48,13 @@ export function resolveSceneAudioDuration(audioMetadata, transcript) {
   if (Number.isFinite(audioDuration) && audioDuration > 0) return audioDuration;
 
   const transcriptDuration = Number(transcript?.duration);
-  if (Number.isFinite(transcriptDuration) && transcriptDuration > 0) return transcriptDuration;
+  if (Number.isFinite(transcriptDuration) && transcriptDuration > 0)
+    return transcriptDuration;
 
   let latestEnd = 0;
   for (const item of [
     ...(Array.isArray(transcript?.words) ? transcript.words : []),
-    ...(Array.isArray(transcript?.segments) ? transcript.segments : [])
+    ...(Array.isArray(transcript?.segments) ? transcript.segments : []),
   ]) {
     const end = Number(item?.end);
     if (Number.isFinite(end) && end > latestEnd) latestEnd = end;
@@ -75,13 +78,21 @@ export const scenePlanSchema = {
           visualDescription: { type: "string" },
           animationPlan: { type: "string" },
           duration: { type: "number" },
-          transitionOut: { type: "string" }
+          transitionOut: { type: "string" },
         },
-        required: ["id", "title", "narration", "visualDescription", "animationPlan", "duration", "transitionOut"]
-      }
-    }
+        required: [
+          "id",
+          "title",
+          "narration",
+          "visualDescription",
+          "animationPlan",
+          "duration",
+          "transitionOut",
+        ],
+      },
+    },
   },
-  required: ["videoTitle", "creativeDirection", "scenes"]
+  required: ["videoTitle", "creativeDirection", "scenes"],
 };
 
 export function buildScenePlanPrompt(script, settings) {
@@ -130,8 +141,15 @@ Return:
 `;
 }
 
-export function buildSceneCodePrompt({ scene, settings, creativeDirection, previousSceneTitles, timing }) {
-  const audioDuration = Number(timing?.audioDuration) || Number(scene.duration) || 0;
+export function buildSceneCodePrompt({
+  scene,
+  settings,
+  creativeDirection,
+  previousSceneTitles,
+  timing,
+}) {
+  const audioDuration =
+    Number(timing?.audioDuration) || Number(scene.duration) || 0;
   const sceneDuration = Number(scene.duration) || audioDuration;
   const timedScene = {
     id: scene.id,
@@ -141,27 +159,43 @@ export function buildSceneCodePrompt({ scene, settings, creativeDirection, previ
     animationPlan: scene.animationPlan,
     plannedDuration: Number(scene.plannedDuration ?? scene.duration) || null,
     duration: sceneDuration,
-    transitionOut: scene.transitionOut
+    transitionOut: scene.transitionOut,
   };
-  const transcript = timing ? {
-    text: timing.transcript?.text || "",
-    segments: Array.isArray(timing.transcript?.segments)
-      ? timing.transcript.segments
-        .filter(segment => segment && typeof segment === "object"
-          && Number.isFinite(Number(segment.start)) && Number.isFinite(Number(segment.end)))
-        .map(segment => ({ start: Number(segment.start), end: Number(segment.end), text: String(segment.text || "").trim() }))
-      : [],
-    words: Array.isArray(timing.transcript?.words)
-      ? timing.transcript.words
-        .filter(word => word && typeof word === "object"
-          && Number.isFinite(Number(word.start)) && Number.isFinite(Number(word.end)))
-        .map(word => ({
-          start: Number(word.start),
-          end: Number(word.end),
-          word: String(word.word || word.text || "").trim()
-        }))
-      : []
-  } : null;
+  const transcript = timing
+    ? {
+        text: timing.transcript?.text || "",
+        segments: Array.isArray(timing.transcript?.segments)
+          ? timing.transcript.segments
+              .filter(
+                (segment) =>
+                  segment &&
+                  typeof segment === "object" &&
+                  Number.isFinite(Number(segment.start)) &&
+                  Number.isFinite(Number(segment.end)),
+              )
+              .map((segment) => ({
+                start: Number(segment.start),
+                end: Number(segment.end),
+                text: String(segment.text || "").trim(),
+              }))
+          : [],
+        words: Array.isArray(timing.transcript?.words)
+          ? timing.transcript.words
+              .filter(
+                (word) =>
+                  word &&
+                  typeof word === "object" &&
+                  Number.isFinite(Number(word.start)) &&
+                  Number.isFinite(Number(word.end)),
+              )
+              .map((word) => ({
+                start: Number(word.start),
+                end: Number(word.end),
+                word: String(word.word || word.text || "").trim(),
+              }))
+          : [],
+      }
+    : null;
   return `
 You are an expert creative developer writing a complete, original motion-graphics scene for HyperFrames.
 Generate the visual implementation for ONE scene. The code must be written specifically for this scene's concept; do not use a generic reusable template.
@@ -172,13 +206,17 @@ ${creativeDirection}
 SCENE:
 ${JSON.stringify(timedScene, null, 2)}
 
-${transcript ? `ACTUAL NARRATION TIMING:
+${
+  transcript
+    ? `ACTUAL NARRATION TIMING:
 - Audio duration: ${audioDuration} seconds.
 - Full scene duration: ${sceneDuration} seconds.
 - The script excerpt above is the source of truth for spoken wording. Whisper text below is only a timing reference; do not copy recognition errors.
 - Use phrase and word timings to pace relevant visual reveals and optional short captions. Do not force a caption for every word. If the scene outlasts the audio, complete the visual ending during the remaining time.
 - Timed transcript:
-${JSON.stringify(transcript, null, 2)}` : ""}
+${JSON.stringify(transcript, null, 2)}`
+    : ""
+}
 
 PREVIOUS SCENES (avoid repeating their visual composition):
 ${previousSceneTitles.join(" | ") || "None"}
@@ -221,20 +259,26 @@ The scene should look like a polished, premium technology documentary motion gra
 `;
 }
 
-export function buildAllSceneCodePrompt({ scenes, settings, creativeDirection }) {
-  const scenePrompts = scenes.map((item, index) => {
-    const { timing, ...scene } = item;
-    return `
+export function buildAllSceneCodePrompt({
+  scenes,
+  settings,
+  creativeDirection,
+}) {
+  const scenePrompts = scenes
+    .map((item, index) => {
+      const { timing, ...scene } = item;
+      return `
 SCENE ${scene.id} (${index + 1} of ${scenes.length})
 ${buildSceneCodePrompt({
   scene,
   settings,
   creativeDirection,
-  previousSceneTitles: scenes.slice(0, index).map(previous => previous.title),
-  timing
+  previousSceneTitles: scenes.slice(0, index).map((previous) => previous.title),
+  timing,
 })}
 `;
-  }).join("\n");
+    })
+    .join("\n");
 
   return `
 You are an expert creative developer writing original motion-graphics scenes for HyperFrames.
@@ -242,7 +286,7 @@ Generate complete implementations for ALL ${scenes.length} scenes below in a sin
 
 OUTPUT FORMAT:
 - Return exactly one valid JSON object, with no markdown fences or text outside the JSON.
-- Include exactly one top-level property for each scene ID: ${scenes.map(scene => scene.id).join(", ")}.
+- Include exactly one top-level property for each scene ID: ${scenes.map((scene) => scene.id).join(", ")}.
 - The value for each scene ID must be an object with non-empty string fields: html, css, javascript, and designNotes.
 - Do not omit, rename, or add scene IDs.
 - Escape line breaks as \\n, embedded quotes as \\" and backslashes as \\\\ inside JSON strings. Never include raw line breaks or unescaped control characters inside a JSON string.
