@@ -8,7 +8,9 @@ import os
 import hashlib
 import re
 import subprocess
+import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
 import modal
 
 # ---------------------------------------------------------------------------
@@ -26,6 +28,7 @@ image = (
         "numpy",
         "fastapi[standard]",
         "boto3",
+        "psycopg[binary]",
     )
 )
 
@@ -260,6 +263,39 @@ def upload_wav_to_r2(wav_bytes: bytes, key: str, credentials: dict) -> str:
     return f"{public_base}/{clean_key}" if public_base else f"/{clean_key}"
 
 
+def save_audio_asset_to_db(
+    database_url: str,
+    job_id: str,
+    scene_id: str,
+    public_url: str,
+    r2_key: str,
+    duration: float,
+    size_bytes: int,
+) -> None:
+    """Persist a completed scene audio asset to Neon immediately."""
+    import json
+    import psycopg
+
+    metadata = json.dumps({"duration": duration, "size_bytes": size_bytes})
+    with psycopg.connect(database_url.strip()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE video_job_assets
+                   SET url = %s, storage_key = %s, metadata = %s::jsonb
+                   WHERE job_id = %s
+                     AND scene_id IS NOT DISTINCT FROM %s
+                     AND asset_type = 'audio'""",
+                (public_url, r2_key, metadata, job_id, scene_id),
+            )
+            if cur.rowcount == 0:
+                cur.execute(
+                    """INSERT INTO video_job_assets
+                       (job_id, scene_id, asset_type, url, storage_key, metadata)
+                       VALUES (%s, %s, 'audio', %s, %s, %s::jsonb)""",
+                    (job_id, scene_id, public_url, r2_key, metadata),
+                )
+
+
 # ---------------------------------------------------------------------------
 # 3. Model worker class
 # ---------------------------------------------------------------------------
@@ -269,16 +305,22 @@ def upload_wav_to_r2(wav_bytes: bytes, key: str, credentials: dict) -> str:
 class KokoroTTS:
     @modal.enter()
     def load(self):
+        self.pipelines = {}
+        self._pipeline_lock = threading.Lock()
+
+    def _get_pipeline(self, lang_code: str):
         from kokoro import KPipeline
 
-        lang_codes = {meta["lang_code"] for meta in VOICES.values()}
-        self.pipelines: dict[str, KPipeline] = {}
-        for code in lang_codes:
-            try:
-                self.pipelines[code] = KPipeline(lang_code=code)
-                print(f"[kokoro] pipeline ready: lang_code='{code}'")
-            except Exception as exc:
-                print(f"[kokoro] WARNING: failed to load lang_code='{code}': {exc}")
+        pipeline = self.pipelines.get(lang_code)
+        if pipeline is not None:
+            return pipeline
+        with self._pipeline_lock:
+            pipeline = self.pipelines.get(lang_code)
+            if pipeline is None:
+                pipeline = KPipeline(lang_code=lang_code)
+                self.pipelines[lang_code] = pipeline
+                print(f"[kokoro] pipeline ready: lang_code='{lang_code}'")
+            return pipeline
 
     @modal.method()
     def synthesize(
@@ -293,9 +335,10 @@ class KokoroTTS:
         import soundfile as sf
 
         resolved_lang = lang_code or VOICE_TO_LANG.get(voice, "a")
-        pipeline = self.pipelines.get(resolved_lang)
-        if pipeline is None:
-            raise ValueError(f"No pipeline loaded for lang_code='{resolved_lang}'")
+        try:
+            pipeline = self._get_pipeline(resolved_lang)
+        except Exception as exc:
+            raise ValueError(f"No pipeline loaded for lang_code='{resolved_lang}': {exc}") from exc
 
         chunks = []
         for _i, (_gs, _ps, audio) in enumerate(
@@ -384,8 +427,14 @@ def web():
         voice = str(data.get("voice") or data.get("voice_name") or "af_heart").strip()
         channel_slug = str(data.get("channel_slug", "")).strip()
         topic_slug = str(data.get("topic_slug", "")).strip()
+        job_id = str(data.get("job_id") or topic_slug or "").strip()
+        database_url = str(data.get("database_url") or data.get("databaseUrl") or "").strip()
         scenes = data.get("scenes") or []
-        speed = float(data.get("speed", 1.0))
+        try:
+            speed = float(data.get("speed") if data.get("speed") is not None else 1.0)
+        except (TypeError, ValueError):
+            speed = 1.0
+        speed = min(2.0, max(0.5, speed))
         audio_effects = data.get("audio_effects") or {}
         r2_credentials = data.get("r2_credentials") or data.get("credentials") or {}
 
@@ -396,13 +445,15 @@ def web():
             voice = "af_heart"
 
         tts = KokoroTTS()
-        results = []
 
-        for scene in scenes:
+        def process_scene(scene: dict) -> dict | None:
             scene_idx = scene.get("scene_index", scene.get("scene_number", 1))
+            scene_id = str(scene.get("scene_id") or scene.get("id") or "").strip()
+            if not scene_id and isinstance(scene_idx, int):
+                scene_id = f"scene-{scene_idx:02d}"
             scene_text = str(scene.get("text") or scene.get("audio_text") or scene.get("narration") or "").strip()
             if not scene_text:
-                continue
+                return None
 
             try:
                 audio_bytes = tts.synthesize.remote(
@@ -431,22 +482,47 @@ def web():
                     if duration <= 0:
                         raise ValueError("Generated WAV has no measurable duration.")
 
-                results.append({
+                size_bytes = len(audio_bytes)
+                if database_url and job_id and scene_id:
+                    try:
+                        save_audio_asset_to_db(
+                            database_url=database_url,
+                            job_id=job_id,
+                            scene_id=scene_id,
+                            public_url=public_url,
+                            r2_key=r2_key,
+                            duration=duration,
+                            size_bytes=size_bytes,
+                        )
+                    except Exception as db_exc:
+                        print(f"[Kokoro Bulk] Warning: could not persist audio for {scene_id} to Neon: {db_exc}")
+
+                return {
                     "scene_index": scene_idx,
+                    "scene_id": scene_id or None,
                     "success": True,
                     "public_url": public_url,
                     "r2_key": r2_key,
                     "duration": duration,
-                    "size_bytes": len(audio_bytes),
+                    "size_bytes": size_bytes,
                     "audio_filter": audio_filter,
-                })
+                }
             except Exception as exc:
                 print(f"[Kokoro Bulk] Error on scene {scene_idx}: {exc}")
-                results.append({
+                return {
                     "scene_index": scene_idx,
+                    "scene_id": scene_id or None,
                     "success": False,
                     "error": str(exc),
-                })
+                }
+
+        max_workers = max(1, min(len(scenes), 6))
+        if max_workers == 1:
+            raw_results = [process_scene(scene) for scene in scenes]
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                raw_results = list(executor.map(process_scene, scenes))
+        results = [item for item in raw_results if item is not None]
 
         return {
             "success": any(r.get("success") for r in results),

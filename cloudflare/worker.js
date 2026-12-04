@@ -167,38 +167,6 @@ async function loadAssets(sql, jobId) {
 function sceneAudioDuration(audio, transcript) {
   return resolveSceneAudioDuration(audio?.metadata, transcript);
 }
-async function saveAudioAssetsBatch(sql, jobId, audios, scenes) {
-  const records = audios.map(audio => {
-    const scene = scenes[Number(audio.scene_index) - 1];
-    if (!scene || !audio.success || !audio.public_url) {
-      const detail = typeof audio.error === "string" && audio.error.trim() ? `: ${audio.error.trim()}` : "";
-      throw new Error(`Kokoro audio failed for scene ${audio.scene_index}${detail}.`);
-    }
-    return {
-      scene_id:scene.id,
-      url:audio.public_url,
-      storage_key:audio.r2_key || null,
-      metadata:{duration:audio.duration ?? null,size_bytes:audio.size_bytes ?? null}
-    };
-  });
-  await sql`
-    WITH input AS (
-      SELECT * FROM jsonb_to_recordset(${JSON.stringify(records)}::jsonb)
-        AS x(scene_id text,url text,storage_key text,metadata jsonb)
-    ),
-    updated AS (
-      UPDATE video_job_assets AS a
-      SET url=i.url,storage_key=i.storage_key,metadata=i.metadata
-      FROM input AS i
-      WHERE a.job_id=${jobId} AND a.scene_id=i.scene_id AND a.asset_type='audio'
-      RETURNING a.scene_id
-    )
-    INSERT INTO video_job_assets(job_id,scene_id,asset_type,url,storage_key,metadata)
-    SELECT ${jobId},i.scene_id,'audio',i.url,i.storage_key,i.metadata
-    FROM input AS i
-    WHERE NOT EXISTS (SELECT 1 FROM updated AS u WHERE u.scene_id=i.scene_id)
-  `;
-}
 function credentials(env) {
   return {
     account_id: required(env.R2_ACCOUNT_ID, "R2_ACCOUNT_ID"),
@@ -375,32 +343,93 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
 
       if (shouldRun("kokoro_audio")) {
         currentStage = "kokoro_audio";
-        await stepRun(step, env, kind, id, "kokoro_audio", "Generate narration with Kokoro", async () => {
-          const missing = [];
-          for (let i=0;i<scenes.length;i++) {
-            if (!assets.get(`${scenes[i].id}:audio`)?.url) {
-              missing.push({ scene_index:i+1, text:scenes[i].narration, audio_text:scenes[i].narration });
-            }
-          }
-          if (!missing.length) return { reused:scenes.length };
-          const base = required(env.KOKORO_API_URL,"KOKORO_API_URL").replace(/\/$/,"");
-          const result = await jsonRequest(`${base}/bulk-generate`, {
-            method:"POST",
-            body:JSON.stringify({
-              voice:env.KOKORO_VOICE || "af_heart",
-              speed:Number(env.KOKORO_SPEED || 1),
-              channel_slug:"frameforge", topic_slug:id, scenes:missing,
-              r2_credentials:{...creds,bucket_name:creds.bucket}
-            })
-          });
-          if (!Array.isArray(result.audios)) {
-            const keys = result && typeof result === "object" ? Object.keys(result).join(", ") : "";
-            const detail = typeof result?.error === "string" ? ` ${result.error}` : "";
-            throw new Error(`Kokoro response did not include an audios array${keys ? ` (response keys: ${keys})` : ""}.${detail}`);
-          }
-          await saveAudioAssetsBatch(sql,id,result.audios,scenes);
-          return { generated:result.audios.length };
+        await markStep(env, kind, id, "kokoro_audio", "running", {
+          label: "Generate narration with Kokoro",
+          startedAt: new Date().toISOString()
         });
+        assets = await loadAssets(sql, id);
+        const missing = [];
+        for (let i=0;i<scenes.length;i++) {
+          if (!assets.get(`${scenes[i].id}:audio`)?.url) {
+            missing.push({ scene:scenes[i], sceneIndex:i+1 });
+          }
+        }
+        if (!missing.length) {
+          await markStep(env, kind, id, "kokoro_audio", "completed", {
+            label: "All scene narration audio ready",
+            reused: scenes.length,
+            completedAt: new Date().toISOString()
+          });
+        } else {
+          const base = required(env.KOKORO_API_URL,"KOKORO_API_URL").replace(/\/+$/,"");
+          const speed = Number(env.KOKORO_SPEED);
+          const outcomes = await Promise.allSettled(
+            missing.map(({ scene, sceneIndex }) =>
+              step.do(
+                `kokoro-audio-${scene.id}`,
+                { retries: { limit: 2, delay: "10 seconds", backoff: "exponential" } },
+                async () => {
+                  const existingRows = await sql`SELECT url FROM video_job_assets
+                    WHERE job_id=${id} AND scene_id=${scene.id} AND asset_type='audio' AND url IS NOT NULL LIMIT 1`;
+                  if (existingRows.length && existingRows[0].url) {
+                    return { sceneId:scene.id, reused:true, url:existingRows[0].url };
+                  }
+
+                  const result = await jsonRequest(`${base}/bulk-generate`, {
+                    method:"POST",
+                    body:JSON.stringify({
+                      voice:env.KOKORO_VOICE || "af_heart",
+                      speed:Number.isFinite(speed) && speed > 0 ? speed : 1,
+                      channel_slug:"frameforge",
+                      topic_slug:id,
+                      job_id:id,
+                      database_url:env.DATABASE_URL,
+                      scenes:[{
+                        scene_index:sceneIndex,
+                        scene_id:scene.id,
+                        text:scene.narration,
+                        audio_text:scene.narration
+                      }],
+                      r2_credentials:{...creds,bucket_name:creds.bucket}
+                    })
+                  });
+                  if (!Array.isArray(result.audios) || !result.audios.length) {
+                    const keys = result && typeof result === "object" ? Object.keys(result).join(", ") : "";
+                    const detail = typeof result?.error === "string" ? ` ${result.error}` : "";
+                    throw new Error(`Kokoro response did not include audio for ${scene.id}${keys ? ` (response keys: ${keys})` : ""}.${detail}`);
+                  }
+                  const audio = result.audios.find(item => item.scene_id === scene.id || Number(item.scene_index) === sceneIndex) || result.audios[0];
+                  if (!audio?.success || !audio?.public_url) {
+                    const detail = typeof audio?.error === "string" && audio.error.trim() ? `: ${audio.error.trim()}` : "";
+                    throw new Error(`Kokoro audio failed for ${scene.id}${detail}.`);
+                  }
+                  await saveAsset(sql, {
+                    jobId:id,
+                    sceneId:scene.id,
+                    assetType:"audio",
+                    url:audio.public_url,
+                    storageKey:audio.r2_key || null,
+                    metadata:{duration:audio.duration ?? null,size_bytes:audio.size_bytes ?? null}
+                  });
+                  return { sceneId:scene.id, url:audio.public_url };
+                }
+              )
+            )
+          );
+          const failed = outcomes.filter(item => item.status === "rejected");
+          if (failed.length) {
+            const firstError = failed[0].reason?.message || String(failed[0].reason);
+            throw new Error(failed.length === 1
+              ? firstError
+              : `${failed.length} scenes failed Kokoro audio generation. First error: ${firstError}`);
+          }
+          await markStep(env, kind, id, "kokoro_audio", "completed", {
+            label: "All scene narration audio generated",
+            generated: missing.length,
+            reused: scenes.length - missing.length,
+            completedAt: new Date().toISOString()
+          });
+        }
       }
 
       if (shouldRun("whisper_transcription")) {
