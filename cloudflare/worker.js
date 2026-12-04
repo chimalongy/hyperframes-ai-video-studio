@@ -47,6 +47,96 @@ function extractSceneRepairError(job, sceneId, fallbackError = null) {
   }
   return null;
 }
+function findScenesNeedingRepair(scenes, errorText = null) {
+  const candidateText = typeof errorText === "string" ? errorText : "";
+  const isScriptRenderError = /sub_timeline_script_failure|Browser:PAGEERROR|ReferenceError|SyntaxError|TypeError|hyperframes-composition/i.test(candidateText);
+  return scenes.filter((scene, index) => {
+    if (!hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok) {
+      return true;
+    }
+    if (!isScriptRenderError) return false;
+    const compPattern = `composition-${String(index + 1).padStart(3, "0")}`;
+    return candidateText.includes(scene.id) || candidateText.includes(compPattern);
+  });
+}
+function enrichScenesWithAssets(scenes, assets) {
+  return scenes.map(scene => {
+    const audio = assets.get(`${scene.id}:audio`);
+    const transcript = assets.get(`${scene.id}:transcript`)?.metadata || {};
+    if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}.`);
+    const audioDuration = sceneAudioDuration(audio, transcript);
+    return {
+      ...scene,
+      audio:{url:audio.url,r2Key:audio.storage_key || null,duration:audioDuration},
+      transcript
+    };
+  });
+}
+async function runSceneCodeBatch(step, env, sql, event, id, job, scenes, assets, scenesToGenerate, { config, previousError = null, roundTag = "" } = {}) {
+  if (!scenesToGenerate.length) return scenes;
+  required(env.LLM_API_URL, "LLM_API_URL");
+  required(env.MODAL_PROXY_TOKEN_ID, "MODAL_PROXY_TOKEN_ID");
+  required(env.MODAL_PROXY_TOKEN_SECRET, "MODAL_PROXY_TOKEN_SECRET");
+
+  await step.do(`spawn-timed-scene-code-workers${roundTag}`, async () => {
+    const instances = scenesToGenerate.map(scene => {
+      const audio = assets.get(`${scene.id}:audio`);
+      const transcript = assets.get(`${scene.id}:transcript`)?.metadata;
+      const audioDuration = sceneAudioDuration(audio, transcript);
+      if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}; run Kokoro audio first.`);
+      if (!audioDuration) {
+        throw new Error(`Audio duration could not be read from Kokoro metadata or Whisper timings for ${scene.id}.`);
+      }
+      if (!transcript || typeof transcript.text !== "string" || !transcript.text.trim()
+        || !Array.isArray(transcript.segments) || !transcript.segments.length
+        || !Array.isArray(transcript.words) || !transcript.words.length) {
+        throw new Error(`A complete Whisper transcript is missing for ${scene.id}.`);
+      }
+      const plannedDuration = Number(scene.duration) || audioDuration;
+      const existingCode = hasCompleteSceneCode(scene.code) ? scene.code : null;
+      const validationError = existingCode ? (() => {
+        const check = validateSceneCode(existingCode, scene.id);
+        return check.ok ? null : check.error;
+      })() : null;
+      const repairError = extractSceneRepairError(job, scene.id, previousError) || validationError;
+      const { code: _omitCode, ...scenePlanOnly } = scene;
+      return {
+        id:`${event.instanceId}-code-${scene.id}${roundTag}`.slice(0,100),
+        params:{
+          kind:"scene_code_child", targetKind:"video", jobId:id, parentWorkflowId:event.instanceId,
+          config,
+          scene:{...scenePlanOnly, plannedDuration, duration:Math.max(plannedDuration,audioDuration)},
+          timing:{audioDuration,transcript}, settings:job.settings || {},
+          creativeDirection:job.settings?.creativeDirection || "",
+          previousSceneTitles:scenes.slice(0,scenes.indexOf(scene)).map(item=>item.title),
+          ...(existingCode && repairError ? { existingCode, repairError } : {})
+        }
+      };
+    });
+    if (!instances.length) return { count:0 };
+    const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
+    const fatal = batch.errors.filter(error=>error.code!==10405);
+    if (fatal.length) throw new Error(`Could not start scene code workers: ${fatal.map(error=>error.message).join("; ")}`);
+    return { count:instances.length };
+  });
+  for (const scene of scenesToGenerate) {
+    const result = await step.waitForEvent(`wait-code-${scene.id}${roundTag}`, {
+      type:`scene-code-${scene.id}`,
+      timeout:"2 hours"
+    });
+    if (result.payload?.status !== "completed") {
+      throw new Error(result.payload?.error || `Scene code generation failed for ${scene.id}.`);
+    }
+  }
+  const saved = await sql`SELECT scenes FROM video_jobs WHERE id=${id}`;
+  const updatedScenes = Array.isArray(saved[0]?.scenes) ? saved[0].scenes : [];
+  const invalidScene = updatedScenes.find(scene => !hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok);
+  if (invalidScene) {
+    const check = validateSceneCode(invalidScene.code, invalidScene.id);
+    throw new Error(`Scene code for ${invalidScene.id} is incomplete or invalid: ${check.error || "missing code"}.`);
+  }
+  return updatedScenes;
+}
 function responseErrorMessage(data, raw) {
   for (const value of [data?.detail, data?.error, data?.message]) {
     if (typeof value === "string" && value.trim()) return value.trim().slice(0, 1200);
@@ -511,94 +601,42 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           ? scenes.filter(scene => scene.id === p.sceneId)
           : scenes.filter(scene => !hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok);
         if (p.sceneId && !scenesToGenerate.length) throw new Error(`Scene ${p.sceneId} was not found in this video job.`);
-        if (scenesToGenerate.length) {
-          required(env.LLM_API_URL, "LLM_API_URL");
-          required(env.MODAL_PROXY_TOKEN_ID, "MODAL_PROXY_TOKEN_ID");
-          required(env.MODAL_PROXY_TOKEN_SECRET, "MODAL_PROXY_TOKEN_SECRET");
-        }
-
-        await step.do("spawn-timed-scene-code-workers", async () => {
-          const instances = scenesToGenerate.map(scene => {
-            const audio = assets.get(`${scene.id}:audio`);
-            const transcript = assets.get(`${scene.id}:transcript`)?.metadata;
-            const audioDuration = sceneAudioDuration(audio, transcript);
-            if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}; run Kokoro audio first.`);
-            if (!audioDuration) {
-              throw new Error(`Audio duration could not be read from Kokoro metadata or Whisper timings for ${scene.id}.`);
-            }
-            if (!transcript || typeof transcript.text !== "string" || !transcript.text.trim()
-              || !Array.isArray(transcript.segments) || !transcript.segments.length
-              || !Array.isArray(transcript.words) || !transcript.words.length) {
-              throw new Error(`A complete Whisper transcript is missing for ${scene.id}.`);
-            }
-            const plannedDuration = Number(scene.duration) || audioDuration;
-            const existingCode = hasCompleteSceneCode(scene.code) ? scene.code : null;
-            const validationError = existingCode ? (() => {
-              const check = validateSceneCode(existingCode, scene.id);
-              return check.ok ? null : check.error;
-            })() : null;
-            const repairError = extractSceneRepairError(job, scene.id, p.previousError) || validationError;
-            const { code: _omitCode, ...scenePlanOnly } = scene;
-            return {
-              id:`${event.instanceId}-code-${scene.id}`.slice(0,100),
-              params:{
-                kind:"scene_code_child", targetKind:"video", jobId:id, parentWorkflowId:event.instanceId,
-                config:p.config,
-                scene:{...scenePlanOnly, plannedDuration, duration:Math.max(plannedDuration,audioDuration)},
-                timing:{audioDuration,transcript}, settings:job.settings || {},
-                creativeDirection:job.settings?.creativeDirection || "",
-                previousSceneTitles:scenes.slice(0,scenes.indexOf(scene)).map(item=>item.title),
-                ...(existingCode && repairError ? { existingCode, repairError } : {})
-              }
-            };
-          });
-          if (!instances.length) return { count:0 };
-          const batch = await env.FRAMEFORGE_WORKFLOW.createBatch({ instances });
-          const fatal = batch.errors.filter(error=>error.code!==10405);
-          if (fatal.length) throw new Error(`Could not start scene code workers: ${fatal.map(error=>error.message).join("; ")}`);
-          return { count:instances.length };
+        scenes = await runSceneCodeBatch(step, env, sql, event, id, job, scenes, assets, scenesToGenerate, {
+          config:p.config,
+          previousError:p.previousError
         });
-        for (const scene of scenesToGenerate) {
-          const result = await step.waitForEvent(`wait-code-${scene.id}`, {
-            type:`scene-code-${scene.id}`,
-            timeout:"2 hours"
-          });
-          if (result.payload?.status !== "completed") {
-            throw new Error(result.payload?.error || `Scene code generation failed for ${scene.id}.`);
-          }
-        }
-        const saved = await sql`SELECT scenes FROM video_jobs WHERE id=${id}`;
-        scenes = Array.isArray(saved[0]?.scenes) ? saved[0].scenes : [];
-        const invalidScene = scenes.find(scene => !hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok);
-        if (invalidScene) {
-          const check = validateSceneCode(invalidScene.code, invalidScene.id);
-          throw new Error(`Scene code for ${invalidScene.id} is incomplete or invalid: ${check.error || "missing code"}.`);
-        }
         await markStep(env, kind, id, "scene_code", "completed", {
           label:"Scene code generated with narration timings", sceneCount:scenes.length
         });
       }
-      const enriched = scenes.map(scene => {
-        const audio = assets.get(`${scene.id}:audio`);
-        const transcript = assets.get(`${scene.id}:transcript`)?.metadata || {};
-        if (!audio?.url) throw new Error(`Audio is missing for ${scene.id}.`);
-        const audioDuration = sceneAudioDuration(audio, transcript);
-        return {
-          ...scene,
-          audio:{url:audio.url,r2Key:audio.storage_key || null,duration:audioDuration},
-          transcript
-        };
-      });
 
-      let submission = null;
       if (shouldRun("modal_submission") || startAt === "modal_render") {
-        currentStage = "modal_submission";
-        submission = await stepRun(step, env, kind, id, "modal_submission", "Submit render to Modal", async () => {
-          const url = required(env.MODAL_RENDER_API_URL,"MODAL_RENDER_API_URL").replace(/\/$/,"");
-          const headers = {};
-          const callbackUrl = `${required(p.workerPublicUrl,"worker public URL").replace(/\/$/,"")}/modal-callback`;
+        const preRenderRepairError = p.previousError || job.pipeline?.modal_render?.error || job.error || null;
+        const brokenBeforeRender = findScenesNeedingRepair(scenes, preRenderRepairError);
+        if (brokenBeforeRender.length) {
+          currentStage = "scene_code";
+          await markStep(env, kind, id, "scene_code", "running", {
+            label:`Repairing scene code for ${brokenBeforeRender.map(item => item.id).join(", ")}`
+          });
+          scenes = await runSceneCodeBatch(step, env, sql, event, id, job, scenes, assets, brokenBeforeRender, {
+            config:p.config,
+            previousError:preRenderRepairError,
+            roundTag:"-pre-render"
+          });
+          await markStep(env, kind, id, "scene_code", "completed", {
+            label:"Repaired scene code before rendering", sceneCount:scenes.length
+          });
+        }
+      }
+
+      let enriched = enrichScenesWithAssets(scenes, assets);
+      const submitRender = async (stepKey) => {
+        const url = required(env.MODAL_RENDER_API_URL,"MODAL_RENDER_API_URL").replace(/\/$/,"");
+        const callbackUrl = `${required(p.workerPublicUrl,"worker public URL").replace(/\/$/,"")}/modal-callback`;
+        return step.do(stepKey, { retries:{ limit:2, delay:"10 seconds", backoff:"exponential" } }, async () => {
           const accepted = await jsonRequest(`${url}/render`, {
-            method:"POST", headers,
+            method:"POST",
+            headers:{},
             body:JSON.stringify({
               jobId:id, database_url:env.DATABASE_URL, settings:job.settings || {},
               scenes:enriched, r2_credentials:creds,
@@ -610,16 +648,37 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
           }
           return { accepted:true };
         });
+      };
+
+      let submission = null;
+      if (shouldRun("modal_submission") || startAt === "modal_render") {
+        currentStage = "modal_submission";
+        await markStep(env, kind, id, "modal_submission", "running", {
+          label:"Submit render to Modal",
+          startedAt:new Date().toISOString()
+        });
+        submission = await submitRender("modal_submission");
+        await markStep(env, kind, id, "modal_submission", "completed", {
+          label:"Submit render to Modal",
+          completedAt:new Date().toISOString()
+        });
       }
 
       if (shouldRun("modal_render")) {
         currentStage = "modal_render";
-        await markStep(env, kind, id, "modal_render", "running", { label:"Waiting for Modal rendering and assembly" });
+        const MAX_RENDER_REPAIR_ROUNDS = 2;
         let finalResult = submission?.completedResult || null;
-        if (!finalResult?.finalUrl) {
+
+        for (let repairRound = 0; repairRound <= MAX_RENDER_REPAIR_ROUNDS; repairRound++) {
+          await markStep(env, kind, id, "modal_render", "running", { label:"Waiting for Modal rendering and assembly" });
+          if (finalResult?.finalUrl) break;
+
           let renderJobCompleted = false;
-          for (let attempt=0;attempt<130;attempt++) {
-            const renderJob = await step.do(`check-modal-render-${attempt}`, {
+          let failedRenderError = null;
+          const roundSuffix = repairRound === 0 ? "" : `-r${repairRound}`;
+
+          for (let attempt = 0; attempt < 130; attempt++) {
+            const renderJob = await step.do(`check-modal-render${roundSuffix}-${attempt}`, {
               retries:{ limit:3, delay:"5 seconds", backoff:"exponential" }
             }, async () => {
               const rows = await sql`SELECT status,stage,result,error FROM video_jobs WHERE id=${id}`;
@@ -627,7 +686,8 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
             });
             if (!renderJob) throw new Error(`Video job ${id} was not found while waiting for Modal.`);
             if (renderJob.status === "failed") {
-              throw new Error(renderJob.error || `Modal rendering failed during ${renderJob.stage || "rendering"}.`);
+              failedRenderError = renderJob.error || `Modal rendering failed during ${renderJob.stage || "rendering"}.`;
+              break;
             }
             if (renderJob.status === "cancelled") {
               return { jobId:id, status:"cancelled" };
@@ -637,10 +697,40 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
               renderJobCompleted = true;
               break;
             }
-            if (attempt < 129) await step.sleep(`wait-modal-render-${attempt}`, "30 seconds");
+            if (attempt < 129) await step.sleep(`wait-modal-render${roundSuffix}-${attempt}`, "30 seconds");
           }
-          if (!renderJobCompleted) throw new Error("Modal render job did not finish within 65 minutes.");
+
+          if (renderJobCompleted) break;
+          if (!failedRenderError) throw new Error("Modal render job did not finish within 65 minutes.");
+
+          const brokenScenes = repairRound < MAX_RENDER_REPAIR_ROUNDS
+            ? findScenesNeedingRepair(scenes, failedRenderError)
+            : [];
+          if (!brokenScenes.length) {
+            throw new Error(failedRenderError);
+          }
+
+          currentStage = "scene_code";
+          await markStep(env, kind, id, "scene_code", "running", {
+            label:`Auto-repairing scene code after render error (${brokenScenes.map(item => item.id).join(", ")})`
+          });
+          scenes = await runSceneCodeBatch(step, env, sql, event, id, job, scenes, assets, brokenScenes, {
+            config:p.config,
+            previousError:failedRenderError,
+            roundTag:`-repair-${repairRound}`
+          });
+          await markStep(env, kind, id, "scene_code", "completed", {
+            label:"Repaired scene code from render error", sceneCount:scenes.length
+          });
+          enriched = enrichScenesWithAssets(scenes, assets);
+
+          await sql`UPDATE video_jobs SET status='running',stage='modal_submission',error=NULL,modal_call_id=NULL,updated_at=NOW() WHERE id=${id}`;
+          currentStage = "modal_submission";
+          submission = await submitRender(`modal_submission-repair-${repairRound}`);
+          finalResult = submission?.completedResult || null;
+          currentStage = "modal_render";
         }
+
         if (!finalResult?.finalUrl) throw new Error("Modal did not return a final video URL.");
         await markStep(env, kind, id, "modal_render", "completed", {
           label:"Modal rendering and assembly completed", finalUrl:finalResult.finalUrl

@@ -27,7 +27,7 @@ export async function POST(request, { params }) {
         return NextResponse.json({error:"This scene is already being generated."},{status:409});
       }
     }
-    const previousError = body.step === "scene_code"
+    const previousError = ["scene_code", "modal_submission", "modal_render"].includes(body.step)
       ? (job.pipeline?.[`scene_code_${body.sceneId}`]?.error || job.pipeline?.modal_render?.error || job.error || null)
       : null;
     const rerendersVideo = body.step !== "finalize";
