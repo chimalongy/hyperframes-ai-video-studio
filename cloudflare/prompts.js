@@ -259,6 +259,36 @@ The scene should look like a polished, premium technology documentary motion gra
 `;
 }
 
+export function buildSceneCodeRepairPrompt({
+  scene,
+  settings,
+  creativeDirection,
+  previousSceneTitles,
+  timing,
+  existingCode,
+  error
+}) {
+  const basePrompt = buildSceneCodePrompt({
+    scene,
+    settings,
+    creativeDirection,
+    previousSceneTitles,
+    timing
+  });
+  return `${basePrompt}
+
+PREVIOUSLY GENERATED CODE THAT FAILED:
+${JSON.stringify(existingCode, null, 2)}
+
+ERROR TO FIX:
+${String(error || "Unknown scene code or render error").slice(0, 3000)}
+
+REPAIR INSTRUCTIONS:
+- Fix the error above in the previously generated code while keeping the scene plan, visual concept, and narration timing.
+- Ensure every variable and identifier in "javascript" is declared before use, there are no typos or missing line breaks (such as "ntl" instead of "tl"), no closing </script> or </style> tags appear, and window.__timelines["${scene.id}"] = tl; is registered.
+- Return only the corrected valid JSON object with non-empty html, css, javascript, and designNotes fields.`;
+}
+
 export function buildAllSceneCodePrompt({
   scenes,
   settings,

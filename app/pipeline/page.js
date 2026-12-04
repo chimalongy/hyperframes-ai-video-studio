@@ -1090,9 +1090,16 @@ export default function PipelinePage() {
                         const manualCodeAvailable = codeTimingReady && canManuallySaveCode;
                         const codeError = pipeline[`scene_code_${scene.id}`]?.error;
                         const transcriptError = pipeline[`whisper_transcription_${scene.id}`]?.error;
+                        const renderErrorCandidate = pipeline.modal_render?.error || job.error || "";
+                        const compPattern = `composition-${String(index + 1).padStart(3, "0")}`;
+                        const renderSceneError = typeof renderErrorCandidate === "string"
+                          && (renderErrorCandidate.includes(scene.id) || renderErrorCandidate.includes(compPattern))
+                          ? renderErrorCandidate.split("\n")[0]
+                          : null;
                         const operationErrors = [
                           codeError && `Code: ${codeError}`,
-                          transcriptError && `Transcript: ${transcriptError}`
+                          transcriptError && `Transcript: ${transcriptError}`,
+                          renderSceneError && `Render: ${renderSceneError}`
                         ].filter(Boolean);
                         return (
                           <SceneCard

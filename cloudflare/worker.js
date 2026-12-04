@@ -3,6 +3,7 @@ import { neon } from "@neondatabase/serverless";
 import {
   buildLlmJsonRequest,
   buildSceneCodePrompt,
+  buildSceneCodeRepairPrompt,
   buildScenePlanPrompt,
   resolveSceneAudioDuration,
   scenePlanSchema,
@@ -29,6 +30,22 @@ function required(value, name) {
 function hasCompleteSceneCode(code) {
   return code && ["html","css","javascript","designNotes"]
     .every(field => typeof code[field] === "string" && code[field].trim());
+}
+function extractSceneRepairError(job, sceneId, fallbackError = null) {
+  const sceneCodeError = job.pipeline?.[`scene_code_${sceneId}`]?.error;
+  if (typeof sceneCodeError === "string" && sceneCodeError.trim()) {
+    return sceneCodeError.trim().slice(0, 3000);
+  }
+  const candidates = [job.pipeline?.modal_render?.error, job.error, fallbackError]
+    .filter(value => typeof value === "string" && value.trim());
+  const indexMatch = String(sceneId || "").match(/(\d+)$/);
+  const compPattern = indexMatch ? `composition-${indexMatch[1].padStart(3, "0")}` : null;
+  for (const candidate of candidates) {
+    if (candidate.includes(sceneId) || (compPattern && candidate.includes(compPattern))) {
+      return candidate.trim().slice(0, 3000);
+    }
+  }
+  return null;
 }
 function responseErrorMessage(data, raw) {
   for (const value of [data?.detail, data?.error, data?.message]) {
@@ -203,22 +220,28 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
       const targetKind = p.targetKind || "scene";
       try {
         await stepRun(step, env, targetKind, id, childKey, `Generate code: ${p.scene.title}`, async () => {
-          const basePrompt = buildSceneCodePrompt({
+          const promptArgs = {
             scene: p.scene,
             settings: p.settings,
             creativeDirection: p.creativeDirection || "",
             previousSceneTitles: p.previousSceneTitles || [],
             timing: p.timing
-          });
+          };
           let code = null;
           let validation = { ok: false, error: "Code generation did not run." };
-          let prompt = basePrompt;
+          let prompt = (p.existingCode && p.repairError)
+            ? buildSceneCodeRepairPrompt({ ...promptArgs, existingCode: p.existingCode, error: p.repairError })
+            : buildSceneCodePrompt(promptArgs);
           for (let attempt = 1; attempt <= 3; attempt++) {
             code = await llmJson(env, prompt, sceneCodeSchema);
             validation = validateSceneCode(code, p.scene.id);
             if (validation.ok) break;
             if (attempt < 3) {
-              prompt = `${basePrompt}\n\nIMPORTANT REPAIR INSTRUCTION:\nYour previous JSON output failed validation with this error:\n${validation.error}\n\nFix that issue completely (make sure every variable/identifier in javascript is declared, there are no typos like "ntl", and window.__timelines["${p.scene.id}"] = tl; is registered). Return only valid JSON.`;
+              prompt = buildSceneCodeRepairPrompt({
+                ...promptArgs,
+                existingCode: code,
+                error: validation.error
+              });
             }
           }
           if (!validation.ok) {
@@ -486,7 +509,7 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         });
         const scenesToGenerate = p.sceneId
           ? scenes.filter(scene => scene.id === p.sceneId)
-          : scenes.filter(scene => !hasCompleteSceneCode(scene.code));
+          : scenes.filter(scene => !hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok);
         if (p.sceneId && !scenesToGenerate.length) throw new Error(`Scene ${p.sceneId} was not found in this video job.`);
         if (scenesToGenerate.length) {
           required(env.LLM_API_URL, "LLM_API_URL");
@@ -509,15 +532,23 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
               throw new Error(`A complete Whisper transcript is missing for ${scene.id}.`);
             }
             const plannedDuration = Number(scene.duration) || audioDuration;
+            const existingCode = hasCompleteSceneCode(scene.code) ? scene.code : null;
+            const validationError = existingCode ? (() => {
+              const check = validateSceneCode(existingCode, scene.id);
+              return check.ok ? null : check.error;
+            })() : null;
+            const repairError = extractSceneRepairError(job, scene.id, p.previousError) || validationError;
+            const { code: _omitCode, ...scenePlanOnly } = scene;
             return {
               id:`${event.instanceId}-code-${scene.id}`.slice(0,100),
               params:{
                 kind:"scene_code_child", targetKind:"video", jobId:id, parentWorkflowId:event.instanceId,
                 config:p.config,
-                scene:{...scene, plannedDuration, duration:Math.max(plannedDuration,audioDuration)},
+                scene:{...scenePlanOnly, plannedDuration, duration:Math.max(plannedDuration,audioDuration)},
                 timing:{audioDuration,transcript}, settings:job.settings || {},
                 creativeDirection:job.settings?.creativeDirection || "",
-                previousSceneTitles:scenes.slice(0,scenes.indexOf(scene)).map(item=>item.title)
+                previousSceneTitles:scenes.slice(0,scenes.indexOf(scene)).map(item=>item.title),
+                ...(existingCode && repairError ? { existingCode, repairError } : {})
               }
             };
           });
@@ -538,8 +569,11 @@ export class FrameForgeWorkflow extends WorkflowEntrypoint {
         }
         const saved = await sql`SELECT scenes FROM video_jobs WHERE id=${id}`;
         scenes = Array.isArray(saved[0]?.scenes) ? saved[0].scenes : [];
-        const missingCode = scenes.find(scene => !hasCompleteSceneCode(scene.code));
-        if (missingCode) throw new Error(`Scene code is still missing for ${missingCode.id}.`);
+        const invalidScene = scenes.find(scene => !hasCompleteSceneCode(scene.code) || !validateSceneCode(scene.code, scene.id).ok);
+        if (invalidScene) {
+          const check = validateSceneCode(invalidScene.code, invalidScene.id);
+          throw new Error(`Scene code for ${invalidScene.id} is incomplete or invalid: ${check.error || "missing code"}.`);
+        }
         await markStep(env, kind, id, "scene_code", "completed", {
           label:"Scene code generated with narration timings", sceneCount:scenes.length
         });
