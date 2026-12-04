@@ -6121,7 +6121,7 @@ var FrameForgeWorkflow = class extends WorkflowEntrypoint {
         let plan = job2.pipeline_data?.plan || null;
         if (shouldRun("script_analysis")) {
           currentStage = "script_analysis";
-          plan = await stepRun(step, env, kind, id, "script_analysis", "Kimi script analysis", async () => {
+          plan = await stepRun(step, env, kind, id, "script_analysis", `${env.LLM_MODEL || "LLM"} script analysis`, async () => {
             const generated = await llmJson(env, buildScenePlanPrompt(job2.script, settings), scenePlanSchema);
             if (!Array.isArray(generated.scenes) || !generated.scenes.length || generated.scenes.length > 40) {
               throw new Error("LLM must return between 1 and 40 scenes.");

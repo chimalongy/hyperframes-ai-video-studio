@@ -51,14 +51,46 @@ CREATE TABLE IF NOT EXISTS video_job_assets (
 );
 CREATE INDEX IF NOT EXISTS video_job_assets_job_idx ON video_job_assets(job_id);
 
+CREATE TABLE IF NOT EXISTS llm_models (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  api_url TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO llm_models (id, name, api_url, model_id)
+VALUES
+  (
+    'kimi-k3-1-pro',
+    'Kimi K3.1 Pro',
+    'https://abisola-mercy-odeshola--ep-kimi-k3-1-pro-server.us-west.modal.direct',
+    'moonshotai/Kimi-K3.1-Pro'
+  ),
+  (
+    'glm-5-4',
+    'GLM 5.4',
+    'https://abisola-mercy-odeshola--ep-glm-5-4-server.us-west.modal.direct',
+    'zai-org/GLM-5.4'
+  )
+ON CONFLICT (id) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS app_settings (
   id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   llm_model TEXT NOT NULL DEFAULT 'moonshotai/Kimi-K3.1-Pro',
+  default_llm_model_id TEXT REFERENCES llm_models(id) ON DELETE SET NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS llm_model TEXT NOT NULL DEFAULT 'moonshotai/Kimi-K3.1-Pro';
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS default_llm_model_id TEXT REFERENCES llm_models(id) ON DELETE SET NULL;
 ALTER TABLE app_settings DROP COLUMN IF EXISTS groq_api_key;
 ALTER TABLE app_settings DROP COLUMN IF EXISTS groq_model;
+
+INSERT INTO app_settings (id, llm_model, default_llm_model_id)
+VALUES (1, 'moonshotai/Kimi-K3.1-Pro', 'kimi-k3-1-pro')
+ON CONFLICT (id) DO UPDATE SET
+  default_llm_model_id = COALESCE(app_settings.default_llm_model_id, 'kimi-k3-1-pro');
 
 CREATE TABLE IF NOT EXISTS posts (
   id TEXT PRIMARY KEY,

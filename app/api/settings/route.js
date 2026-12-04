@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getLlmSettings, saveLlmModel } from "@/lib/llm-settings";
+import { getLlmSettings, LlmSettingsError, setDefaultLlmModel } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,7 +9,8 @@ export async function GET() {
     const settings = await getLlmSettings();
     return NextResponse.json(settings, { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "Could not load LLM settings." }, { status: 500 });
+    const status = error instanceof LlmSettingsError ? error.status : 500;
+    return NextResponse.json({ error: error.message || "Could not load LLM settings." }, { status });
   }
 }
 
@@ -25,14 +26,15 @@ export async function PUT(request) {
       return NextResponse.json({ error: "Settings must be provided as a JSON object." }, { status: 400 });
     }
 
-    const model = typeof body.model === "string" ? body.model.trim() : "";
-    if (!model || model.length > 200) {
-      return NextResponse.json({ error: "Enter a model ID no longer than 200 characters." }, { status: 400 });
+    const defaultModelId = typeof body.defaultModelId === "string" ? body.defaultModelId.trim() : "";
+    if (!defaultModelId) {
+      return NextResponse.json({ error: "Select a default model." }, { status: 400 });
     }
 
-    const settings = await saveLlmModel(model);
+    const settings = await setDefaultLlmModel(defaultModelId);
     return NextResponse.json(settings, { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ error: error.message || "Could not save LLM settings." }, { status: 500 });
+    const status = error instanceof LlmSettingsError ? error.status : 500;
+    return NextResponse.json({ error: error.message || "Could not update default LLM model." }, { status });
   }
 }

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { assertLlmEnvConfig } from "@/lib/llm-settings";
+import { assertLlmReady } from "@/lib/llm-settings";
 import { normalizeScenePlan } from "@/lib/scene-plan";
 import { normalizeVideoSettings } from "@/lib/video-settings";
 
@@ -57,9 +57,9 @@ export async function POST(request) {
     }
 
     try {
-      assertLlmEnvConfig();
+      await assertLlmReady();
     } catch (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+      return NextResponse.json({ error: error.message }, { status: error.status || 400 });
     }
     jobId = crypto.randomUUID();
     await db()`INSERT INTO scene_generation_jobs (id,status,stage,script,pipeline,pipeline_data,post_id)

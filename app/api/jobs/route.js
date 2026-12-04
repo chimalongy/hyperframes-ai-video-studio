@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { assertLlmEnvConfig } from "@/lib/llm-settings";
+import { assertLlmReady } from "@/lib/llm-settings";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -95,9 +95,9 @@ export async function POST(request) {
     }
     if (scenes.some(scene => !completeCode(scene.code))) {
       try {
-        assertLlmEnvConfig();
+        await assertLlmReady();
       } catch (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
+        return NextResponse.json({ error: error.message }, { status: error.status || 400 });
       }
     }
     settings = { ...settings, creativeDirection };

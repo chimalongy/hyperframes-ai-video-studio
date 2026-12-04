@@ -4,7 +4,7 @@ FrameForge runs its orchestration on Cloudflare Workflows, uses Modal-hosted `mo
 
 ## Credential model requested for this project
 
-Service credentials and URLs (including `LLM_API_URL`, `MODAL_PROXY_TOKEN_ID`, and `MODAL_PROXY_TOKEN_SECRET`) are configured in the Next.js application's environment. The active model ID (`LLM_MODEL`, defaulting to `moonshotai/Kimi-K3.1-Pro`) can also be overridden in Neon's `app_settings` table from `/settings`. When generation starts, the Next.js server sends the required configuration in the Cloudflare Workflow request payload because scene generation runs in that Workflow. The Workflow passes the required database and R2 values to Modal as request parameters.
+Service credentials and URLs (including `MODAL_PROXY_TOKEN_ID` and `MODAL_PROXY_TOKEN_SECRET`, plus fallback `LLM_API_URL` and `LLM_MODEL`) are configured in the Next.js application's environment. Configured LLM endpoints (such as `moonshotai/Kimi-K3.1-Pro` and `zai-org/GLM-5.4`) and the active default model selection are stored in Neon (`llm_models` and `app_settings`) and managed from `/settings`. When generation starts, the Next.js server sends the selected default model's endpoint/ID and environment credentials in the Cloudflare Workflow request payload because scene generation runs in that Workflow. The Workflow passes the required database and R2 values to Modal as request parameters.
 
 - No Cloudflare Worker secrets are required.
 - No Cloudflare custom bearer token is used.

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { db } from "@/lib/db";
 import { startCloudflareWorkflow } from "@/lib/cloudflare-workflows";
-import { assertLlmEnvConfig } from "@/lib/llm-settings";
+import { assertLlmReady } from "@/lib/llm-settings";
 import { normalizeVideoSettings } from "@/lib/video-settings";
 
 export const runtime = "nodejs";
@@ -71,9 +71,9 @@ export async function POST(request) {
       return NextResponse.json({ error: "Paste a script with at least 80 characters." }, { status: 400 });
     }
     try {
-      assertLlmEnvConfig();
+      await assertLlmReady();
     } catch (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
+      return NextResponse.json({ error: error.message }, { status: error.status || 400 });
     }
 
     const settings = normalizeVideoSettings(body.settings);
